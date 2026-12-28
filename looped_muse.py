@@ -241,7 +241,6 @@ class MuseGlimmerLoopedModel(nn.Module):
             "inputs_embeds": inputs_embeds,
             "attention_mask": attention_mask,
             "past_key_values": past_key_values,
-            "cache_position": cache_position,
             "position_ids": position_ids,
         }
         causal_mask_mapping = {
