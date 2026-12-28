@@ -164,14 +164,19 @@ def train_full(args):
         p.requires_grad = False
     text_model.enable_input_require_grads()
 
-    # Attach LoRA to the recurrent core (and optionally prelude/coda border layers)
+    # Attach LoRA to the recurrent core (and optionally prelude/coda border layers).
+    # Use an explicit regex (PEFT's layers_pattern fails on top-level `layers.<idx>` without `model.` prefix).
     lora_layers = list(range(max(0, args.loop_start - 4), min(text_model.config.num_hidden_layers, args.loop_end + 4)))
+    if args.lora_all_layers:
+        target_modules = r"^(?:.*\.)?layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)|mlp\.(gate_proj|up_proj|down_proj))$"
+    else:
+        idx_pat = "|".join(str(i) for i in lora_layers)
+        target_modules = rf"^(?:.*\.)?layers\.({idx_pat})\.(self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)|mlp\.(gate_proj|up_proj|down_proj))$"
     lora_cfg = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_r * 2,
         lora_dropout=0.05,
-        layers_to_transform=lora_layers if not args.lora_all_layers else None,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        target_modules=target_modules,
     )
     text_model = get_peft_model(text_model, lora_cfg)
     text_model.print_trainable_parameters()
