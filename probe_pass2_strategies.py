@@ -85,12 +85,17 @@ def main():
     cache_dir = Path(args.tap_cache_dir or f"/content/tap_cache_{args.preset}")
 
     cmeta = json.loads((cache_dir / "meta.json").read_text(encoding="utf-8"))
-    out_mult = float(cmeta["output_multiplier"])
-    softcap = cmeta["softcap"]
+    t_out_mult = float(cmeta["output_multiplier"])
+    t_softcap = cmeta["softcap"]
 
     cfg_path = hf_hub_download(drafter_id, "config.json", token=hf_token)
     wt_path = hf_hub_download(drafter_id, "model.safetensors", token=hf_token)
     dcfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    # CRITICAL: Match Basalt batch_draft.cpp:104! Drafter uses raw lm_head (scale=1.0, no softcap) unless dflash_config specifies otherwise!
+    dsub = dcfg.get("dflash_config", {})
+    out_mult = float(dsub.get("output_multiplier") or 1.0)
+    softcap = float(dsub["final_logit_softcapping"]) if dsub.get("final_logit_softcapping") is not None else None
+    print(f"[scale] Teacher: mult={t_out_mult:.4f} cap={t_softcap} | Drafter (Basalt exact!): mult={out_mult:.4f} cap={softcap}", flush=True)
 
     drafter = LoopedDFlash2Model(dcfg, num_loops=2, init_gate=0.0).to(torch.bfloat16)
     drafter.load_hf_weights(wt_path)
@@ -102,10 +107,12 @@ def main():
         lm_head.weight.copy_(lm_w)
     del lm_w
 
-    emb_w = load_embed_weight_fast(target_id, hf_token)
-    # Save embed_tokens.pt inside tap_cache for future instant reuse!
     emb_cache = cache_dir / "embed_tokens.pt"
-    if not emb_cache.is_file():
+    if emb_cache.is_file():
+        emb_w = torch.load(emb_cache, map_location="cuda").to(torch.bfloat16)
+        print(f"[embed] Loaded cached {emb_cache} {tuple(emb_w.shape)}", flush=True)
+    else:
+        emb_w = load_embed_weight_fast(target_id, hf_token)
         torch.save(emb_w.cpu(), emb_cache)
         print(f"[embed] Saved {emb_cache} for fast Phase-2 training reuse!", flush=True)
 
@@ -116,15 +123,24 @@ def main():
 
     print(f"\n=== ZERO-SHOT PASS-2 STRATEGY PROBE ({len(val_files)} held-out seqs, B={B}) ===", flush=True)
 
-    # Pre-run Pass 1 once on all val files
+    # Pre-run Pass 1 once on all val files and verify exact CE/KL loss at scale=1.0 vs wrong 0.196!
     pass1_cache = []
+    ce_raw_sum = ce_shrunk_sum = conf_raw_sum = conf_shrunk_sum = 0.0
     for vf in val_files:
         rec = torch.load(vf, map_location="cuda")
         h1_norm, h1_raw, ctx_kvs = run_one_pass(drafter, rec["taps"], rec["x0"], rec["anchors"])
         l1 = compute_logits(h1_norm, lm_head, out_mult, softcap)
+        l1_shrunk = compute_logits(h1_norm, lm_head, t_out_mult, t_softcap)
+        t_arg = rec["t_argmax"].long()
+        ce_raw_sum += F.cross_entropy(l1.reshape(-1, l1.shape[-1]), t_arg.reshape(-1)).item() / len(val_files)
+        ce_shrunk_sum += F.cross_entropy(l1_shrunk.reshape(-1, l1.shape[-1]), t_arg.reshape(-1)).item() / len(val_files)
         p1 = F.softmax(l1, dim=-1)
         conf1, pred1 = p1.max(dim=-1)  # [M, D1]
+        conf_raw_sum += conf1[:, 0].mean().item() / len(val_files)
+        conf_shrunk_sum += F.softmax(l1_shrunk, dim=-1).max(dim=-1)[0][:, 0].mean().item() / len(val_files)
         pass1_cache.append((rec, h1_raw, ctx_kvs, pred1, conf1))
+    print(f"[DIAGNOSTIC] Stock K=1 @ scale=1.0 (Basalt exact): CE={ce_raw_sum:.3f}, pos1 mean_conf={conf_raw_sum:.3f}", flush=True)
+    print(f"[DIAGNOSTIC] Stock K=1 @ scale={t_out_mult:.3f} (WRONG!) : CE={ce_shrunk_sum:.3f}, pos1 mean_conf={conf_shrunk_sum:.3f}\n", flush=True)
 
     def report(name: str, preds_list: list[torch.Tensor]):
         tot_tau = 0.0
