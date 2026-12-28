@@ -576,16 +576,46 @@ def train_full(args):
 
     target_layers = get_transformer_layers(text_model)
 
-    # Register forward hooks on exact DFlash-2 target_layer_ids
+    # Register forward hooks on exact DFlash-2 target_layer_ids.
+    # CRITICAL for Qwen4-35B-A3B (4-stream Hyper-Connections, `hc_count=4`):
+    #   `Qwen4MoeTextDecoderLayer` outputs `[B, L, 4*H = 8192]`.
+    #   `incoai/Qwen4-35B-A3B-DFlash2` (`target_layers=[19,23,27,31,35]`, `hc_mean=False`) reads
+    #   layer `lid + 1`'s `attn_hyper_connection` output (`mixed_input`, shape `[B, L, H = 2048]`),
+    #   matching Basalt `src/models/qwen4exp/decode/verify/record_layer.cpp:244-247` bit-for-bit!
+    #   (Pass `--hc-mean` only for drafters trained on the 4-stream mean `dflash2_tap`.)
+    # Plain residual models (Muse-Glimmer-1.5) hook `target_layers[lid]` directly.
+    has_hc = len(target_layers) > 0 and hasattr(target_layers[0], "attn_hyper_connection")
+    hc_count = int(getattr(getattr(text_model, "config", None), "hc_count", 4)) if has_hc else 1
     captured: dict[int, torch.Tensor] = {}
     hooks = []
     for lid in drafter.target_layer_ids:
-        def _mk(idx):
-            def _hook(_mod, _inp, out):
-                h = out[0] if isinstance(out, tuple) else out
-                captured[idx] = h.detach()
-            return _hook
-        hooks.append(target_layers[lid].register_forward_hook(_mk(lid)))
+        if has_hc and not args.hc_mean:
+            def _mk_hc_mix(idx):
+                def _hook(_mod, _inp, out):
+                    h = out[0] if isinstance(out, tuple) else out
+                    captured[idx] = h.detach()
+                return _hook
+            if lid + 1 < len(target_layers):
+                hooks.append(target_layers[lid + 1].attn_hyper_connection.register_forward_hook(_mk_hc_mix(lid)))
+            elif hasattr(text_model, "hyper_connection_mixer"):
+                hooks.append(text_model.hyper_connection_mixer.register_forward_hook(_mk_hc_mix(lid)))
+            else:
+                raise RuntimeError(f"Cannot hook HC mixed tap for final layer {lid}")
+        elif has_hc and args.hc_mean:
+            def _mk_hc_mean(idx):
+                def _hook(_mod, _inp, out):
+                    h = out[0] if isinstance(out, tuple) else out
+                    captured[idx] = h.detach().unflatten(-1, (hc_count, drafter.hidden_size)).mean(dim=-2)
+                return _hook
+            hooks.append(target_layers[lid].register_forward_hook(_mk_hc_mean(lid)))
+        else:
+            def _mk(idx):
+                def _hook(_mod, _inp, out):
+                    h = out[0] if isinstance(out, tuple) else out
+                    captured[idx] = h.detach()
+                return _hook
+            hooks.append(target_layers[lid].register_forward_hook(_mk(lid)))
+    print(f"[hooks] Registered {len(hooks)} taps on {drafter.target_layer_ids} (has_hc={has_hc}, hc_mean={args.hc_mean})", flush=True)
 
     # 3. Configure trainable parameters
     if args.mode == "bridge-only":
@@ -922,6 +952,7 @@ def main():
     ap.add_argument("--lora-alpha", type=float, default=64.0)
     ap.add_argument("--lora-lr", type=float, default=2e-4)
     ap.add_argument("--grad-checkpoint", action="store_true")
+    ap.add_argument("--hc-mean", action="store_true", help="Use 4-stream HC mean tap instead of layer+1 attn_hyper_connection mix")
     ap.add_argument("--num-loops", type=int, default=2)
     ap.add_argument("--init-gate", type=float, default=0.05)
     ap.add_argument("--seq-len", type=int, default=1024)
