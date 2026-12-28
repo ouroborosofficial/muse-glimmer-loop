@@ -221,9 +221,9 @@ def train_full(args):
         tok,
         seq_len=args.seq_len,
         seed=args.seed,
-        max_samples=total_steps * args.grad_accum + 64,
+        max_samples=total_steps * args.grad_accum * args.batch_size + 64,
     )
-    loader = DataLoader(ds, batch_size=1)
+    loader = DataLoader(ds, batch_size=args.batch_size)
     it = iter(loader)
 
     out_dir = Path(args.output_dir)
@@ -323,13 +323,14 @@ def main():
     ap.add_argument("--loop-end", type=int, default=32)
     ap.add_argument("--max-loops", type=int, default=3)
     ap.add_argument("--seq-len", type=int, default=2048)
-    ap.add_argument("--grad-accum", type=int, default=8)
-    ap.add_argument("--max-steps", type=int, default=600)  # 600 * 8 * 2048 = ~9.8M tokens PoC!
+    ap.add_argument("--batch-size", type=int, default=2)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--max-steps", type=int, default=300)  # 300 * 4 * 2 * 2048 = ~4.9M tokens fast PoC!
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-all-layers", action="store_true")
-    ap.add_argument("--lora-lr", type=float, default=1e-4)
-    ap.add_argument("--bridge-lr", type=float, default=2e-3)
-    ap.add_argument("--ponder-beta", type=float, default=0.01)
+    ap.add_argument("--lora-lr", type=float, default=1.5e-4)
+    ap.add_argument("--bridge-lr", type=float, default=6e-3)
+    ap.add_argument("--ponder-beta", type=float, default=0.0)
     ap.add_argument("--chunk-ce", type=int, default=256)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--log-every", type=int, default=10)

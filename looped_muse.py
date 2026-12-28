@@ -34,8 +34,9 @@ class LoopConfig:
     max_loops: int = 3         # K_max during training (k=1 is standard 52L pass)
     use_anchor: bool = True    # Inject normalized prelude h_entry on k >= 2
     use_halting: bool = True   # Learn per-token ACT/Ouro halting head
-    ponder_beta: float = 0.01  # Penalty encouraging early exit when extra loop doesn't help
-    deep_supervision_weights: tuple[float, ...] = (0.20, 0.35, 0.45)  # For k=1,2,3
+    ponder_beta: float = 0.0   # Keep 0.0 in Stage 1 so halting never collapses to K=1 before gates open
+    halt_uniform_kl: float = 0.05  # Ouro-style uniform prior preventing premature halting collapse
+    deep_supervision_weights: tuple[float, ...] = (0.10, 0.40, 0.50)  # Strong pressure on K=2, K=3 while anchoring K=1
     chunk_ce_size: int = 256   # Tokens per chunked softcapped CE slice
     grad_checkpoint_loop: bool = True
 
@@ -360,9 +361,16 @@ class MuseGlimmerLoopedModel(nn.Module):
                 # Expected ponder steps E[steps] = sum_k (k+1) * q_k
                 exp_k = sum((k + 1) * q_list[k] for k in range(K)).mean()
                 expected_steps = exp_k
-                # Entropy + mild ponder regularization encouraging adaptive halting without collapse
+                # Ouro-style KL(q || Uniform) regularizer keeps all loop depths alive while training!
+                q_stack = torch.stack(q_list, dim=-1).clamp_min(1e-6)  # [B, T, K]
+                uniform_kl = (q_stack * (torch.log(q_stack) + math.log(K))).sum(dim=-1).mean()
                 halt_mix_loss = sum(q_list[k].mean() * per_loop_losses[k] for k in range(K))
-                total_loss = 0.7 * total_loss + 0.3 * halt_mix_loss + self.loop_cfg.ponder_beta * (exp_k - 1.0)
+                total_loss = (
+                    0.85 * total_loss
+                    + 0.15 * halt_mix_loss
+                    + self.loop_cfg.halt_uniform_kl * uniform_kl
+                    + self.loop_cfg.ponder_beta * (exp_k - 1.0)
+                )
         else:
             total_loss = None
             expected_steps = torch.tensor(float(K), device=input_ids.device)
