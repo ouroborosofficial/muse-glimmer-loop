@@ -855,6 +855,10 @@ def train_two_phase(args):
         ]
 
     use_gc = args.grad_checkpoint or (args.preset == "muse")
+    # Loss-only scalar logit temperature so training gets ZERO free lunch from shrinking hidden-state norms!
+    # (Not exported to safetensors; forces 100% of K2 gradient to improve true token ranking / E[tau]!)
+    loss_log_temp = nn.Parameter(torch.zeros(1, device="cuda", dtype=torch.float32))
+    param_groups.append({"params": [loss_log_temp], "lr": 5e-2, "weight_decay": 0.0})
     n_train = sum(p.numel() for p in drafter.parameters() if p.requires_grad)
     print(f"[Phase 2] Trainable params: {n_train:,} | grad_ckpt={use_gc} | VRAM pre-step: {torch.cuda.memory_allocated()/1e9:.2f} GB", flush=True)
 
@@ -933,28 +937,29 @@ def train_two_phase(args):
                 freeze_pass1=(args.mode == "bridge-only"),
                 grad_checkpoint=use_gc,
             )
+            temp_scale = loss_log_temp.clamp(-2.5, 2.5).exp()
             if args.mode == "bridge-only":
                 with torch.no_grad():
                     l1 = compute_logits(outs[0], lm_head, d_out_mult, d_softcap)
-                    loss1 = dflash_distill_loss_topk(l1, top_ids, top_probs, t_arg, pos_decay=args.pos_decay)
+                    loss1 = dflash_distill_loss_topk(l1 * temp_scale.detach(), top_ids, top_probs, t_arg, pos_decay=args.pos_decay)
                     t1, p1 = mean_accepted_length(l1.argmax(-1), t_arg)
                     del l1
                 l2 = compute_logits(outs[-1], lm_head, d_out_mult, d_softcap)
-                loss2 = dflash_distill_loss_topk(l2, top_ids, top_probs, t_arg, pos_decay=args.pos_decay)
+                loss2 = dflash_distill_loss_topk(l2 * temp_scale, top_ids, top_probs, t_arg, pos_decay=args.pos_decay)
                 loss = loss2
                 with torch.no_grad():
                     t2, p2 = mean_accepted_length(l2.argmax(-1), t_arg)
             else:
                 l1 = compute_logits(outs[0], lm_head, d_out_mult, d_softcap)
-                loss1 = dflash_distill_loss_topk(l1, top_ids, top_probs, t_arg, pos_decay=args.pos_decay)
+                loss1 = dflash_distill_loss_topk(l1 * temp_scale, top_ids, top_probs, t_arg, pos_decay=args.pos_decay)
                 with torch.no_grad():
                     t1, p1 = mean_accepted_length(l1.argmax(-1), t_arg)
                 del l1
                 l2 = compute_logits(outs[-1], lm_head, d_out_mult, d_softcap)
-                loss2 = dflash_distill_loss_topk(l2, top_ids, top_probs, t_arg, pos_decay=args.pos_decay)
+                loss2 = dflash_distill_loss_topk(l2 * temp_scale, top_ids, top_probs, t_arg, pos_decay=args.pos_decay)
                 with torch.no_grad():
                     t2, p2 = mean_accepted_length(l2.argmax(-1), t_arg)
-                loss = 0.25 * loss1 + 0.75 * loss2
+                loss = 0.40 * loss1 + 0.60 * loss2
 
             (loss / args.grad_accum).backward()
 
@@ -972,12 +977,13 @@ def train_two_phase(args):
 
         if step == 1 or step % args.log_every == 0 or step == args.max_steps:
             g_abs = float(torch.tanh(drafter.loop_res_gate[0]).abs().mean().item())
+            t_cal = float(loss_log_temp.clamp(-2.5, 2.5).exp().item())
             dt = time.time() - t0
             print(
                 f"step {step:4d}/{args.max_steps} ({dt/step:4.2f}s/st) | "
                 f"loss K1={loss_k1_sum:.4f} K2={loss_k2_sum:.4f} (d={loss_k2_sum-loss_k1_sum:+.4f}) | "
                 f"E[tau] K1={tau_k1_sum:.3f} -> K2={tau_k2_sum:.3f} (d={tau_k2_sum-tau_k1_sum:+.3f}) | "
-                f"|gate|={g_abs:.4f} | peak={torch.cuda.max_memory_allocated()/1e9:.1f}GB",
+                f"|gate|={g_abs:.4f} tcal={t_cal:.3f} | peak={torch.cuda.max_memory_allocated()/1e9:.1f}GB",
                 flush=True,
             )
             if step == 1 or step % (args.log_every * 5) == 0 or step == args.max_steps:
