@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+_smoke_ckpt/
+*.pt
+*.safetensors
+*.bin
+plateau_report.json
+eval_loop_results.json
+train_log.jsonl
