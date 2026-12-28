@@ -40,13 +40,28 @@ def extract_choice_letter(text: str) -> str:
 
 
 @torch.no_grad()
-def eval_nll_dataset(model: MuseGlimmerLoopedModel, tok, texts: list[str], ks: list[int], max_len: int = 1024) -> dict:
+def eval_nll_dataset(model: MuseGlimmerLoopedModel, tok, pairs: list[tuple[str, str]], ks: list[int], max_len: int = 1024) -> dict:
+    """Chat-templated assistant-only masked NLL matching training distribution cleanly!"""
     res = {k: [] for k in ks}
-    for t in texts:
-        ids = tok(t, return_tensors="pt", truncation=True, max_length=max_len).input_ids.to("cuda")
-        if ids.shape[1] < 16:
+    use_chat = hasattr(tok, "apply_chat_template") and bool(tok.chat_template)
+    for q, sol in pairs:
+        if use_chat:
+            p_ids = tok.apply_chat_template([{"role": "user", "content": q}], tokenize=True, add_generation_prompt=True)
+            f_ids = tok.apply_chat_template([{"role": "user", "content": q}, {"role": "assistant", "content": sol}], tokenize=True, add_generation_prompt=False)
+            if isinstance(p_ids, dict) or hasattr(p_ids, "input_ids"): p_ids = p_ids["input_ids"]
+            if isinstance(f_ids, dict) or hasattr(f_ids, "input_ids"): f_ids = f_ids["input_ids"]
+            if p_ids and isinstance(p_ids[0], list): p_ids = p_ids[0]
+            if f_ids and isinstance(f_ids[0], list): f_ids = f_ids[0]
+        else:
+            p_ids = tok.encode(f"Problem:\n{q}\n\nSolution:\n", add_special_tokens=True)
+            f_ids = p_ids + tok.encode(sol, add_special_tokens=False)
+        f_ids = f_ids[:max_len]
+        p_len = min(len(p_ids), len(f_ids))
+        if len(f_ids) - p_len < 4:
             continue
+        ids = torch.tensor([f_ids], device="cuda", dtype=torch.long)
         lbl = ids.clone()
+        lbl[:, :p_len] = -100
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             for k in ks:
                 h = model.forward_single_loop(ids, num_loops=k)
@@ -62,6 +77,7 @@ def eval_nll_dataset(model: MuseGlimmerLoopedModel, tok, texts: list[str], ks: l
 
 @torch.no_grad()
 def greedy_gen(model: MuseGlimmerLoopedModel, tok, prompt: str, num_loops: int, max_new: int = 512) -> str:
+    from transformers.cache_utils import DynamicCache
     if hasattr(tok, "apply_chat_template") and tok.chat_template:
         ids = tok.apply_chat_template(
             [{"role": "user", "content": prompt}],
@@ -75,10 +91,13 @@ def greedy_gen(model: MuseGlimmerLoopedModel, tok, prompt: str, num_loops: int, 
         ids = tok(prompt, return_tensors="pt").input_ids
     ids = ids.to("cuda")
     eos_id = tok.eos_token_id or 200001
+    caches = [DynamicCache() for _ in range(num_loops)]
     gen = []
+    past_seen = 0
+    cur_in = ids
     for _ in range(max_new):
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            h = model.forward_single_loop(ids, num_loops=num_loops)[:, -1:, :]
+            h = model.forward_single_loop(cur_in, num_loops=num_loops, loop_caches=caches, past_seen=past_seen)[:, -1:, :]
             logits = model.lm_head(h).float() * model.output_multiplier
             if model.softcap > 0:
                 logits = model.softcap * torch.tanh(logits / model.softcap)
@@ -86,7 +105,8 @@ def greedy_gen(model: MuseGlimmerLoopedModel, tok, prompt: str, num_loops: int, 
         gen.append(nxt)
         if nxt == eos_id:
             break
-        ids = torch.cat([ids, torch.tensor([[nxt]], device="cuda")], dim=1)
+        past_seen += cur_in.shape[1]
+        cur_in = torch.tensor([[nxt]], device="cuda", dtype=torch.long)
     return tok.decode(gen, skip_special_tokens=True)
 
 
@@ -167,10 +187,10 @@ def main():
     suites = load_benchmark_slices(args.n_ppl, max(args.n_ppl, 30), args.n_ppl)
     report = {"ckpt": str(ckpt), "loop_config": meta["loop_config"], "nll": {}, "gen": {}}
 
-    print("\n=== PART 1: STRICTLY HELD-OUT NLL (K=1 STOCK 52L vs K=2 64L vs K=3 76L) ===", flush=True)
+    print("\n=== PART 1: CHAT-TEMPLATED ASSISTANT-ONLY HELD-OUT NLL (K=1 STOCK 52L vs K=2 64L vs K=3 76L) ===", flush=True)
     for name, items in suites.items():
-        texts = [f"Problem:\n{q}\n\nSolution:\n{sol}" for q, sol, _ in items[: args.n_ppl]]
-        r = eval_nll_dataset(model, tok, texts, ks)
+        pairs = [(q, sol) for q, sol, _ in items[: args.n_ppl]]
+        r = eval_nll_dataset(model, tok, pairs, ks)
         report["nll"][name] = r
         print(f"  {name:24s}: " + " | ".join(f"{k}: {v['nll']:.4f} ({v['delta_vs_stock']:+.4f})" for k, v in r.items()), flush=True)
 
