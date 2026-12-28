@@ -3,7 +3,7 @@
 Trains a K=2 iterative-refinement loop over a 5-layer DFlash-2 block-diffusion drafter
 for 100% LOSSLESS speculative decoding speedup on:
   - `--preset qwen4`: Qwen/Qwen4-35B-A3B + incoai/Qwen4-35B-A3B-DFlash2 (0.79 GB drafter, block=8, fits Colab L4 24 GB!)
-  - `--preset muse` : meta-models/Muse-Glimmer-1.5-30B + incoai/Muse-Glimmer-30B-DFlash2 (5.54 GB drafter, block=16, A100-40GB!)
+  - `--preset muse` : meta-models/Muse-Glimmer-1.5-30B + meta-models/Muse-Glimmer-1.5-30B-assistant (5.54 GB drafter, block=16, L4 24GB w/ --two-phase!)
 
 Exact architectural match with Basalt `src/models/qwen4exp/decode/dflash2.cpp` &
 `src/kernels/cuda/dense_ops_attn_prep.cuh` (`dyn_conv2_kernel`):
@@ -508,21 +508,23 @@ def _build_target_device_map(target_id: str, hf_token: str | None) -> dict[str, 
     (just like in Basalt/Nest-LLM!). Vision towers are also pinned to CPU before deletion so they never
     spike VRAM during load.
     """
-    from transformers import AutoConfig
-    cfg = AutoConfig.from_pretrained(target_id, token=hf_token, trust_remote_code=True)
-    mtype = getattr(cfg, "model_type", "")
+    from huggingface_hub import hf_hub_download
+    cfg = json.loads(Path(hf_hub_download(target_id, "config.json", token=hf_token)).read_text(encoding="utf-8"))
+    mtype = str(cfg.get("model_type", ""))
     if "qwen4" in mtype.lower():
-        tc = getattr(cfg, "text_config", cfg)
-        n_layers = int(getattr(tc, "num_hidden_layers", 40))
+        tc = cfg.get("text_config", cfg)
+        n_layers = int(tc.get("num_hidden_layers", 40))
         dmap: dict[str, Any] = {
             "model.visual": "cpu",
+            "mtp": "cpu",
             "model.language_model.embed_tokens": "cpu",
             "model.language_model.rotary_emb": 0,
+            "model.language_model.norm": 0,
             "model.language_model.hyper_connection_mixer": 0,
             "lm_head": 0,
         }
         # Put all 40 decoder layers on GPU 0, EXCEPT the 38.15 GiB CPU N-gram table inside PLE layer(s)!
-        ple_ids = set(getattr(tc, "ple_layer_ids", []) or [])
+        ple_ids = set(tc.get("ple_layer_ids") or [])
         ple_indices = set(ple_ids) | {i - 1 for i in ple_ids if i > 0} | {1}
         for i in range(n_layers):
             if i in ple_indices:
@@ -536,15 +538,15 @@ def _build_target_device_map(target_id: str, hf_token: str | None) -> dict[str, 
                 dmap[f"model.language_model.layers.{i}.ple.value_proj"] = 0
                 dmap[f"model.language_model.layers.{i}.ple.norm_conv"] = 0
                 dmap[f"model.language_model.layers.{i}.ple.norm_key"] = 0
-                dmap[f"model.language_model.layers.{i}.ple.norm_val"] = 0
+                dmap[f"model.language_model.layers.{i}.ple.norm_query"] = 0
                 dmap[f"model.language_model.layers.{i}.ple.ple_embedding"] = "cpu"
             else:
                 dmap[f"model.language_model.layers.{i}"] = 0
         return dmap
     # Muse-Glimmer-1.5-30B: pin vision tower + embed_tokens (2.69 GB) to CPU so L4 24GB stays at ~19 GB peak!
     if "muse" in mtype.lower():
-        tc = getattr(cfg, "text_config", cfg)
-        n_layers = int(getattr(tc, "num_hidden_layers", 52))
+        tc = cfg.get("text_config", cfg)
+        n_layers = int(tc.get("num_hidden_layers", 52))
         dmap = {
             "model.vision_tower": "cpu",
             "model.vision_adapter": "cpu",
@@ -591,7 +593,7 @@ def _load_frozen_target(target_id: str, hf_token: str | None, drafter_cfg: dict[
     for owner in (full_target, getattr(full_target, "model", None)):
         if owner is None:
             continue
-        for attr in ("visual", "vision_tower", "vision_adapter", "vision_projection", "perception_emb_norm"):
+        for attr in ("visual", "mtp", "vision_tower", "vision_adapter", "vision_projection", "perception_emb_norm"):
             if hasattr(owner, attr):
                 delattr(owner, attr)
 
