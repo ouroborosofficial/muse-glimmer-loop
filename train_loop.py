@@ -121,7 +121,8 @@ def run_local_smoke_test():
 
 
 def train_full(args):
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    from peft import LoraConfig, get_peft_model
     from transformers import AutoTokenizer, BitsAndBytesConfig, MuseGlimmerForConditionalGeneration
     from data_pipeline import MixedPackedLoopDataset
 
@@ -155,10 +156,13 @@ def train_full(args):
     del full
     torch.cuda.empty_cache()
 
-    # Freeze base weights + lm_head, enable input grads for gradient checkpointing
-    text_model = prepare_model_for_kbit_training(text_model, use_gradient_checkpointing=False)
+    # Freeze base weights + lm_head without upcasting 2.5 GiB embed_tokens to FP32,
+    # and explicitly enable input grads so torch.utils.checkpoint activates on every layer!
+    for p in text_model.parameters():
+        p.requires_grad = False
     for p in lm_head.parameters():
         p.requires_grad = False
+    text_model.enable_input_require_grads()
 
     # Attach LoRA to the recurrent core (and optionally prelude/coda border layers)
     lora_layers = list(range(max(0, args.loop_start - 4), min(text_model.config.num_hidden_layers, args.loop_end + 4)))
