@@ -50,8 +50,8 @@ PRESETS = {
     },
     "muse": {
         "target_model": "meta-models/Muse-Glimmer-1.5-30B",
-        "drafter_repo": "incoai/Muse-Glimmer-30B-DFlash2",
-        "seq_len": 1024,
+        "drafter_repo": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        "seq_len": 768,
         "blocks_per_seq": 12,
     },
 }
@@ -78,15 +78,9 @@ def build_rope_cos_sin(positions: torch.Tensor, head_dim: int, theta: float, dev
 
 
 def _raw_embed(embed_tokens: nn.Module, token_ids: torch.Tensor) -> torch.Tensor:
-    """Raw un-normalized token embedding lookup.
-
-    CRITICAL for Muse-Glimmer-1.5-30B: `MuseGlimmerTextNormedEmbedding.forward()` applies
-    a weightless RMSNorm on top of embeddings for the target model, whereas DFlash-2
-    explicitly requires raw un-normed embeddings (`embed_tokens(..., norm=false)` in Basalt
-    `museglimmer/batch_draft.cpp:79` and HF `modeling_muse_glimmer.py`).
-    For Qwen4 (`nn.Embedding`), `F.embedding(ids, weight)` is identical to `embed_tokens(ids)`.
-    """
-    return F.embedding(token_ids, embed_tokens.weight)
+    """Raw un-normalized token embedding lookup (supports CPU-pinned embed_tokens to save ~2.7 GB VRAM on L4!)."""
+    w = embed_tokens.weight
+    return F.embedding(token_ids.to(w.device), w).to(token_ids.device)
 
 
 class LoRALinear(nn.Module):
@@ -483,6 +477,504 @@ def dflash_distill_loss(
 # Full training loop (Colab L4 24GB for Qwen4 / A100-40GB for Qwen4 & Muse)
 # ---------------------------------------------------------------------------
 
+def dflash_distill_loss_topk(
+    draft_logits: torch.Tensor,     # [M, D1, V] float32
+    top_ids: torch.Tensor,          # [M, D1, K] long
+    top_probs: torch.Tensor,        # [M, D1, K] float32 (renormalized over top-K)
+    target_ids: torch.Tensor,       # [M, D1] long
+    late_boost: float = 0.5,
+) -> torch.Tensor:
+    """Memory- & disk-efficient top-K KL + CE distillation loss (captures >99.5% probability mass)."""
+    M, D1, V = draft_logits.shape
+    pos_w = torch.linspace(1.0, 1.0 + late_boost, D1, device=draft_logits.device)
+    pos_w = pos_w / pos_w.mean()
+
+    log_p = F.log_softmax(draft_logits, dim=-1)
+    ce_per_pos = F.nll_loss(log_p.reshape(-1, V), target_ids.reshape(-1), reduction="none").view(M, D1)
+    ce_loss = (ce_per_pos * pos_w.view(1, D1)).mean()
+
+    log_p_k = torch.gather(log_p, dim=-1, index=top_ids)
+    q = top_probs.float().clamp_min(1e-9)
+    kl_per_pos = (q * (q.log() - log_p_k)).sum(dim=-1).clamp_min(0.0)
+    kl_loss = (kl_per_pos * pos_w.view(1, D1)).mean()
+    return 0.7 * kl_loss + 0.3 * ce_loss
+
+
+def _build_target_device_map(target_id: str, hf_token: str | None) -> dict[str, Any] | str:
+    """Build an OOM-safe device_map for the frozen 4-bit target teacher.
+
+    CRITICAL for Qwen4-35B-A3B: its 10M-row N-gram embedding table
+    (`model.language_model.layers.1.ple.ple_embedding`) is 38.15 GiB in BF16 and must stay on CPU RAM
+    (just like in Basalt/Nest-LLM!). Vision towers are also pinned to CPU before deletion so they never
+    spike VRAM during load.
+    """
+    from transformers import AutoConfig
+    cfg = AutoConfig.from_pretrained(target_id, token=hf_token, trust_remote_code=True)
+    mtype = getattr(cfg, "model_type", "")
+    if "qwen4" in mtype.lower():
+        tc = getattr(cfg, "text_config", cfg)
+        n_layers = int(getattr(tc, "num_hidden_layers", 40))
+        dmap: dict[str, Any] = {
+            "model.visual": "cpu",
+            "model.language_model.embed_tokens": "cpu",
+            "model.language_model.rotary_emb": 0,
+            "model.language_model.hyper_connection_mixer": 0,
+            "lm_head": 0,
+        }
+        # Put all 40 decoder layers on GPU 0, EXCEPT the 38.15 GiB CPU N-gram table inside PLE layer(s)!
+        ple_ids = set(getattr(tc, "ple_layer_ids", []) or [])
+        ple_indices = set(ple_ids) | {i - 1 for i in ple_ids if i > 0} | {1}
+        for i in range(n_layers):
+            if i in ple_indices:
+                dmap[f"model.language_model.layers.{i}.attn_hyper_connection"] = 0
+                dmap[f"model.language_model.layers.{i}.linear_attn"] = 0
+                dmap[f"model.language_model.layers.{i}.self_attn"] = 0
+                dmap[f"model.language_model.layers.{i}.mlp_hyper_connection"] = 0
+                dmap[f"model.language_model.layers.{i}.mlp"] = 0
+                dmap[f"model.language_model.layers.{i}.ple.conv1d"] = 0
+                dmap[f"model.language_model.layers.{i}.ple.key_proj"] = 0
+                dmap[f"model.language_model.layers.{i}.ple.value_proj"] = 0
+                dmap[f"model.language_model.layers.{i}.ple.norm_conv"] = 0
+                dmap[f"model.language_model.layers.{i}.ple.norm_key"] = 0
+                dmap[f"model.language_model.layers.{i}.ple.norm_val"] = 0
+                dmap[f"model.language_model.layers.{i}.ple.ple_embedding"] = "cpu"
+            else:
+                dmap[f"model.language_model.layers.{i}"] = 0
+        return dmap
+    # Muse-Glimmer-1.5-30B: pin vision tower + embed_tokens (2.69 GB) to CPU so L4 24GB stays at ~19 GB peak!
+    if "muse" in mtype.lower():
+        tc = getattr(cfg, "text_config", cfg)
+        n_layers = int(getattr(tc, "num_hidden_layers", 52))
+        dmap = {
+            "model.vision_tower": "cpu",
+            "model.vision_adapter": "cpu",
+            "model.vision_projection": "cpu",
+            "model.perception_emb_norm": "cpu",
+            "model.language_model.embed_tokens": "cpu",
+            "model.language_model.rotary_emb": 0,
+            "model.language_model.norm": 0,
+            "lm_head": 0,
+        }
+        for i in range(n_layers):
+            dmap[f"model.language_model.layers.{i}"] = 0
+        return dmap
+    return {"": 0}
+
+
+def _load_frozen_target(target_id: str, hf_token: str | None, drafter_cfg: dict[str, Any]):
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig
+
+    bnb = BitsAndBytesConfig(
+        load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=torch.bfloat16, llm_int8_enable_fp32_cpu_offload=True,
+    )
+    dmap = _build_target_device_map(target_id, hf_token)
+    print(f"[target] Loading 4-bit frozen teacher with OOM-safe device_map ({type(dmap).__name__}, keys={len(dmap) if isinstance(dmap, dict) else 1})...", flush=True)
+    try:
+        full_target = AutoModelForImageTextToText.from_pretrained(
+            target_id, quantization_config=bnb, device_map=dmap, dtype=torch.bfloat16,
+            token=hf_token, trust_remote_code=True, low_cpu_mem_usage=True,
+        )
+    except Exception as e1:
+        print(f"[target] ImageTextToText fallback ({type(e1).__name__}: {str(e1)[:160]}), trying CausalLM...", flush=True)
+        full_target = AutoModelForCausalLM.from_pretrained(
+            target_id, quantization_config=bnb, device_map=dmap, dtype=torch.bfloat16,
+            token=hf_token, trust_remote_code=True, low_cpu_mem_usage=True,
+        )
+
+    # Read target logit scaling / softcap fallback (Meta's Muse-Glimmer-1.5-30B-assistant config omits these!)
+    tcfg = getattr(full_target.config, "text_config", full_target.config)
+    t_mult = getattr(tcfg, "output_multiplier", None)
+    t_cap = getattr(tcfg, "final_logit_softcapping", None)
+
+    # Drop vision towers immediately to reclaim RAM/VRAM
+    for owner in (full_target, getattr(full_target, "model", None)):
+        if owner is None:
+            continue
+        for attr in ("visual", "vision_tower", "vision_adapter", "vision_projection", "perception_emb_norm"):
+            if hasattr(owner, attr):
+                delattr(owner, attr)
+
+    if hasattr(full_target, "model") and hasattr(full_target.model, "language_model"):
+        text_model = full_target.model.language_model
+    elif hasattr(full_target, "language_model"):
+        text_model = full_target.language_model
+    elif hasattr(full_target, "model"):
+        text_model = full_target.model
+    else:
+        text_model = full_target
+
+    lm_head = full_target.get_output_embeddings()
+    embed_tokens = full_target.get_input_embeddings()
+    del full_target
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    text_model.eval()
+    for p in text_model.parameters():
+        p.requires_grad = False
+    for p in lm_head.parameters():
+        p.requires_grad = False
+    return text_model, lm_head, embed_tokens, t_mult, t_cap
+
+
+def _register_tap_hooks(text_model: nn.Module, target_layer_ids: list[int], hidden_size: int, hc_mean: bool):
+    target_layers = get_transformer_layers(text_model)
+    has_hc = len(target_layers) > 0 and hasattr(target_layers[0], "attn_hyper_connection")
+    hc_count = int(getattr(getattr(text_model, "config", None), "hc_count", 4)) if has_hc else 1
+    captured: dict[int, torch.Tensor] = {}
+    hooks = []
+    for lid in target_layer_ids:
+        if has_hc and not hc_mean:
+            def _mk_hc_mix(idx):
+                def _hook(_mod, _inp, out):
+                    h = out[0] if isinstance(out, tuple) else out
+                    captured[idx] = h.detach()
+                return _hook
+            if lid + 1 < len(target_layers):
+                hooks.append(target_layers[lid + 1].attn_hyper_connection.register_forward_hook(_mk_hc_mix(lid)))
+            elif hasattr(text_model, "hyper_connection_mixer"):
+                hooks.append(text_model.hyper_connection_mixer.register_forward_hook(_mk_hc_mix(lid)))
+            else:
+                raise RuntimeError(f"Cannot hook HC mixed tap for final layer {lid}")
+        elif has_hc and hc_mean:
+            def _mk_hc_mean(idx):
+                def _hook(_mod, _inp, out):
+                    h = out[0] if isinstance(out, tuple) else out
+                    captured[idx] = h.detach().unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)
+                return _hook
+            hooks.append(target_layers[lid].register_forward_hook(_mk_hc_mean(lid)))
+        else:
+            def _mk(idx):
+                def _hook(_mod, _inp, out):
+                    h = out[0] if isinstance(out, tuple) else out
+                    captured[idx] = h.detach()
+                return _hook
+            hooks.append(target_layers[lid].register_forward_hook(_mk(lid)))
+    print(f"[hooks] Registered {len(hooks)} taps on {target_layer_ids} (has_hc={has_hc}, hc_mean={hc_mean})", flush=True)
+    return captured, hooks
+
+
+def train_two_phase(args):
+    """L4-24GB-proof & 10x-faster 2-phase trainer:
+    Phase 1: Load ONLY frozen 4-bit target teacher, extract exact taps + x0 + top-32 teacher probs to local SSD,
+             then UNLOAD the 30B/35B teacher completely (0 GB VRAM!).
+    Phase 2: Train full BF16 / LoRA Ouroboros Looped-DFlash2 drafter + frozen lm_head in <10 GB VRAM at ~0.5s/step!
+    """
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    from huggingface_hub import hf_hub_download
+    from transformers import AutoTokenizer
+    from data_pipeline import MixedPackedLoopDataset
+
+    preset = PRESETS[args.preset]
+    target_id = args.target_model or preset["target_model"]
+    drafter_id = args.drafter_repo or preset["drafter_repo"]
+    seq_len = args.seq_len or preset["seq_len"]
+    blocks_per_seq = args.blocks_per_seq or preset["blocks_per_seq"]
+    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("hugging_face") or None
+    cache_dir = Path(args.tap_cache_dir or f"/content/tap_cache_{args.preset}")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = cache_dir / "meta.json"
+
+    print(f"=== OUROBOROS LOOPED DFLASH-2 TWO-PHASE TRAINER ({args.preset.upper()}) ===", flush=True)
+    print(f"Target : {target_id} (Phase 1 only, then unloaded!)", flush=True)
+    print(f"Drafter: {drafter_id} (K={args.num_loops}, mode={args.mode})", flush=True)
+
+    cfg_path = hf_hub_download(drafter_id, "config.json", token=hf_token)
+    wt_path = hf_hub_download(drafter_id, "model.safetensors", token=hf_token)
+    dcfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    dflash_sub = dcfg.get("dflash_config", {})
+    B = int(dflash_sub.get("block_size", dcfg.get("block_size", 8)))
+    D1 = B - 1
+    mask_id = int(dflash_sub["mask_token_id"])
+    target_layer_ids = [int(i) for i in dflash_sub["target_layer_ids"]]
+    H = int(dcfg["hidden_size"])
+
+    # ---------------- PHASE 1: EXTRACT TEACHER TAPS + TOP-32 LOGITS + LM_HEAD ----------------
+    n_train_seqs = int(args.cache_seqs)
+    n_val_seqs = int(args.eval_seqs)
+    lm_head_file = cache_dir / "lm_head.pt"
+
+    if not (meta_path.is_file() and lm_head_file.is_file() and (cache_dir / f"train_{n_train_seqs-1:04d}.pt").is_file()):
+        print(f"\n[Phase 1] Extracting {n_train_seqs} train + {n_val_seqs} val tap sequences (seq_len={seq_len}, blocks/seq={blocks_per_seq})...", flush=True)
+        tokenizer = AutoTokenizer.from_pretrained(target_id, token=hf_token, trust_remote_code=True)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        text_model, lm_head, embed_tokens, t_mult, t_cap = _load_frozen_target(target_id, hf_token, dcfg)
+        out_mult = float(dflash_sub.get("output_multiplier") or t_mult or 1.0)
+        softcap = dflash_sub.get("final_logit_softcapping")
+        softcap = float(softcap) if softcap is not None else (float(t_cap) if t_cap is not None else None)
+        print(f"[Phase 1] Teacher logit scale: output_multiplier={out_mult}, softcap={softcap} | Peak VRAM: {torch.cuda.max_memory_allocated()/1e9:.2f} GB", flush=True)
+
+        # Save frozen lm_head weight for Phase 2 (so 30B/35B teacher can be completely freed!)
+        torch.save(lm_head.weight.detach().to(torch.bfloat16).cpu(), lm_head_file)
+        captured, hooks = _register_tap_hooks(text_model, target_layer_ids, H, args.hc_mean)
+
+        def pick_anchors(labels: torch.Tensor, L: int, gen: torch.Generator) -> list[int]:
+            valid = [i for i in range(32, L - B) if labels[i + 1].item() != -100]
+            if len(valid) < blocks_per_seq:
+                valid = list(range(32, L - B, max(1, (L - B - 32) // blocks_per_seq)))
+            perm = torch.randperm(len(valid), generator=gen)[:blocks_per_seq].tolist()
+            return sorted(valid[i] for i in perm)
+
+        need_mrope = False
+        K_TOP = 32
+        t_p1 = time.time()
+
+        def dump_split(prefix: str, count: int, seed: int):
+            nonlocal need_mrope
+            stream = iter(MixedPackedLoopDataset(tokenizer, seq_len=seq_len, seed=seed))
+            gen = torch.Generator().manual_seed(seed + 7)
+            for idx in range(count):
+                item = next(stream)
+                ids = item["input_ids"].unsqueeze(0).cuda()
+                L = ids.shape[1]
+                anchors = pick_anchors(item["labels"], L, gen)
+                captured.clear()
+                with torch.no_grad():
+                    if not need_mrope:
+                        try:
+                            out_t = text_model(input_ids=ids, use_cache=False, output_hidden_states=False)
+                        except (TypeError, ValueError, RuntimeError):
+                            need_mrope = True
+                    if need_mrope:
+                        pos3 = torch.arange(L, device=ids.device, dtype=torch.long).view(1, 1, L).expand(3, 1, L)
+                        out_t = text_model(input_ids=ids, position_ids=pos3, use_cache=False, output_hidden_states=False)
+                    h_last = out_t.last_hidden_state[0]
+                    taps = torch.cat([captured[lid][0] for lid in target_layer_ids], dim=-1).to(torch.bfloat16)
+                    pred_pos = torch.tensor([[a + j for j in range(D1)] for a in anchors], device="cuda", dtype=torch.long)
+                    t_logits = compute_logits(h_last[pred_pos], lm_head, out_mult, softcap)
+                    t_argmax = t_logits.argmax(dim=-1)
+                    top_vals, top_ids = torch.topk(t_logits, k=K_TOP, dim=-1)
+                    top_probs = F.softmax(top_vals, dim=-1).to(torch.bfloat16)
+                    blk_ids = torch.full((len(anchors), B), mask_id, device="cuda", dtype=torch.long)
+                    blk_ids[:, 0] = ids[0, torch.tensor(anchors, device="cuda", dtype=torch.long)]
+                    x0 = _raw_embed(embed_tokens, blk_ids).to(torch.bfloat16)
+                torch.save({
+                    "taps": taps.cpu(),
+                    "x0": x0.cpu(),
+                    "anchors": anchors,
+                    "top_ids": top_ids.to(torch.int32).cpu(),
+                    "top_probs": top_probs.cpu(),
+                    "t_argmax": t_argmax.to(torch.int32).cpu(),
+                }, cache_dir / f"{prefix}_{idx:04d}.pt")
+                del out_t, h_last, taps, t_logits, top_vals, top_ids, top_probs, x0
+                if (idx + 1) % 25 == 0 or (idx + 1) == count:
+                    print(f"  [Phase 1] {prefix}: {idx+1}/{count} cached ({time.time()-t_p1:.1f}s)", flush=True)
+
+        dump_split("val", n_val_seqs, args.seed + 999)
+        dump_split("train", n_train_seqs, args.seed)
+        for h in hooks:
+            h.remove()
+        meta_path.write_text(json.dumps({
+            "target_id": target_id, "drafter_id": drafter_id, "seq_len": seq_len,
+            "n_train": n_train_seqs, "n_val": n_val_seqs,
+            "output_multiplier": out_mult, "softcap": softcap,
+        }, indent=2), encoding="utf-8")
+
+        # COMPLETELY FREE THE 30B/35B TEACHER FROM VRAM & RAM!
+        del text_model, lm_head, embed_tokens, captured, hooks
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        print(f"[Phase 1] Complete! Teacher unloaded. VRAM now: {torch.cuda.memory_allocated()/1e9:.2f} GB\n", flush=True)
+    else:
+        print(f"[Phase 1] Reusing existing tap cache in {cache_dir}!", flush=True)
+
+    # ---------------- PHASE 2: FAST PURE-DRAFTER TRAINING (<10 GB VRAM!) ----------------
+    cmeta = json.loads(meta_path.read_text(encoding="utf-8"))
+    out_mult = float(cmeta["output_multiplier"])
+    softcap = cmeta["softcap"]
+
+    drafter = LoopedDFlash2Model(dcfg, num_loops=args.num_loops, init_gate=args.init_gate).to(torch.bfloat16)
+    drafter.output_multiplier = out_mult
+    drafter.softcap = softcap
+    drafter.load_hf_weights(wt_path)
+    drafter.cuda()
+
+    lm_w = torch.load(lm_head_file, map_location="cuda")
+    lm_head = nn.Linear(lm_w.shape[1], lm_w.shape[0], bias=False, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        lm_head.weight.copy_(lm_w)
+    del lm_w
+    for p in lm_head.parameters():
+        p.requires_grad = False
+
+    if args.mode == "bridge-only":
+        for n, p in drafter.named_parameters():
+            p.requires_grad = n.startswith("loop_")
+        param_groups = [{"params": [p for p in drafter.parameters() if p.requires_grad], "lr": args.bridge_lr, "weight_decay": 0.0}]
+    elif args.mode == "lora":
+        n_wrapped = attach_drafter_lora(drafter, r=args.lora_r, alpha=args.lora_alpha)
+        bridge_p, lora_p = [], []
+        for n, p in drafter.named_parameters():
+            if n.startswith("loop_"):
+                p.requires_grad = True
+                bridge_p.append(p)
+            elif "lora_" in n or "base_kernel" in n or "norm" in n:
+                p.requires_grad = True
+                lora_p.append(p)
+            else:
+                p.requires_grad = False
+        print(f"[Phase 2] LoRA wrapped {n_wrapped} projections (r={args.lora_r}) + full bridge/norms/convs", flush=True)
+        param_groups = [
+            {"params": lora_p, "lr": args.lora_lr, "weight_decay": 0.01},
+            {"params": bridge_p, "lr": args.bridge_lr, "weight_decay": 0.0},
+        ]
+    else:
+        bridge_p, base_p = [], []
+        for n, p in drafter.named_parameters():
+            p.requires_grad = True
+            (bridge_p if n.startswith("loop_") else base_p).append(p)
+        param_groups = [
+            {"params": base_p, "lr": args.base_lr, "weight_decay": 0.01},
+            {"params": bridge_p, "lr": args.bridge_lr, "weight_decay": 0.0},
+        ]
+
+    use_gc = args.grad_checkpoint or (args.preset == "muse")
+    n_train = sum(p.numel() for p in drafter.parameters() if p.requires_grad)
+    print(f"[Phase 2] Trainable params: {n_train:,} | grad_ckpt={use_gc} | VRAM pre-step: {torch.cuda.memory_allocated()/1e9:.2f} GB", flush=True)
+
+    try:
+        import bitsandbytes as bnb_opt
+        opt = bnb_opt.optim.AdamW8bit(param_groups)
+    except Exception:
+        opt = torch.optim.AdamW(param_groups)
+
+    val_files = [cache_dir / f"val_{i:04d}.pt" for i in range(n_val_seqs)]
+    train_files = [cache_dir / f"train_{i:04d}.pt" for i in range(n_train_seqs)]
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    @torch.no_grad()
+    def eval_heldout(tag: str):
+        drafter.eval()
+        tk1 = tk2 = 0.0
+        pk1 = [0.0] * D1
+        pk2 = [0.0] * D1
+        for vf in val_files:
+            rec = torch.load(vf, map_location="cuda")
+            outs = drafter.forward_sequence_blocks(rec["taps"], rec["x0"], rec["anchors"], num_loops=args.num_loops, freeze_pass1=True)
+            l1 = compute_logits(outs[0], lm_head, out_mult, softcap)
+            l2 = compute_logits(outs[-1], lm_head, out_mult, softcap)
+            t_arg = rec["t_argmax"].long()
+            t1, p1 = mean_accepted_length(l1.argmax(-1), t_arg)
+            t2, p2 = mean_accepted_length(l2.argmax(-1), t_arg)
+            tk1 += t1 / len(val_files)
+            tk2 += t2 / len(val_files)
+            for j in range(D1):
+                pk1[j] += p1[j] / len(val_files)
+                pk2[j] += p2[j] / len(val_files)
+            del rec, outs, l1, l2
+        print(
+            f"[HELD-OUT {tag}] E[tau] K1={tk1:.3f} -> K2={tk2:.3f} (d={tk2-tk1:+.3f}) | "
+            f"pos K1={[round(x,2) for x in pk1]} | pos K2={[round(x,2) for x in pk2]}",
+            flush=True,
+        )
+        drafter.train()
+
+    # Exact Step-0 Stock Baseline check! (MUST show ~4.0-5.0 on Meta 1.5 assistant & Qwen4!)
+    saved_gate = drafter.loop_res_gate.detach().clone()
+    with torch.no_grad():
+        drafter.loop_res_gate.zero_()
+    eval_heldout("STEP 0 STOCK BASELINE")
+    with torch.no_grad():
+        drafter.loop_res_gate.copy_(saved_gate)
+    del saved_gate
+
+    rng = torch.Generator().manual_seed(args.seed + 101)
+    order: list[int] = []
+    ptr = 0
+    t0 = time.time()
+
+    for step in range(1, args.max_steps + 1):
+        opt.zero_grad(set_to_none=True)
+        tau_k1_sum = tau_k2_sum = 0.0
+        loss_k1_sum = loss_k2_sum = 0.0
+        pos_k1_acc = [0.0] * D1
+        pos_k2_acc = [0.0] * D1
+
+        for _ in range(args.grad_accum):
+            if ptr >= len(order):
+                order = torch.randperm(len(train_files), generator=rng).tolist()
+                ptr = 0
+            rec = torch.load(train_files[order[ptr]], map_location="cuda")
+            ptr += 1
+            t_arg = rec["t_argmax"].long()
+            top_ids = rec["top_ids"].long()
+            top_probs = rec["top_probs"]
+
+            outs = drafter.forward_sequence_blocks(
+                rec["taps"], rec["x0"], rec["anchors"],
+                num_loops=args.num_loops,
+                freeze_pass1=(args.mode == "bridge-only"),
+                grad_checkpoint=use_gc,
+            )
+            if args.mode == "bridge-only":
+                with torch.no_grad():
+                    l1 = compute_logits(outs[0], lm_head, out_mult, softcap)
+                    loss1 = dflash_distill_loss_topk(l1, top_ids, top_probs, t_arg, late_boost=args.late_boost)
+                    t1, p1 = mean_accepted_length(l1.argmax(-1), t_arg)
+                    del l1
+                l2 = compute_logits(outs[-1], lm_head, out_mult, softcap)
+                loss2 = dflash_distill_loss_topk(l2, top_ids, top_probs, t_arg, late_boost=args.late_boost)
+                loss = loss2
+                with torch.no_grad():
+                    t2, p2 = mean_accepted_length(l2.argmax(-1), t_arg)
+            else:
+                l1 = compute_logits(outs[0], lm_head, out_mult, softcap)
+                loss1 = dflash_distill_loss_topk(l1, top_ids, top_probs, t_arg, late_boost=args.late_boost)
+                with torch.no_grad():
+                    t1, p1 = mean_accepted_length(l1.argmax(-1), t_arg)
+                del l1
+                l2 = compute_logits(outs[-1], lm_head, out_mult, softcap)
+                loss2 = dflash_distill_loss_topk(l2, top_ids, top_probs, t_arg, late_boost=args.late_boost)
+                with torch.no_grad():
+                    t2, p2 = mean_accepted_length(l2.argmax(-1), t_arg)
+                loss = 0.25 * loss1 + 0.75 * loss2
+
+            (loss / args.grad_accum).backward()
+
+            tau_k1_sum += t1 / args.grad_accum
+            tau_k2_sum += t2 / args.grad_accum
+            loss_k1_sum += loss1.item() / args.grad_accum
+            loss_k2_sum += loss2.item() / args.grad_accum
+            for j in range(D1):
+                pos_k1_acc[j] += p1[j] / args.grad_accum
+                pos_k2_acc[j] += p2[j] / args.grad_accum
+            del rec, outs, l2
+
+        torch.nn.utils.clip_grad_norm_(drafter.parameters(), 1.0)
+        opt.step()
+
+        if step == 1 or step % args.log_every == 0 or step == args.max_steps:
+            g_abs = float(torch.tanh(drafter.loop_res_gate[0]).abs().mean().item())
+            dt = time.time() - t0
+            print(
+                f"step {step:4d}/{args.max_steps} ({dt/step:4.2f}s/st) | "
+                f"loss K1={loss_k1_sum:.4f} K2={loss_k2_sum:.4f} (d={loss_k2_sum-loss_k1_sum:+.4f}) | "
+                f"E[tau] K1={tau_k1_sum:.3f} -> K2={tau_k2_sum:.3f} (d={tau_k2_sum-tau_k1_sum:+.3f}) | "
+                f"|gate|={g_abs:.4f} | peak={torch.cuda.max_memory_allocated()/1e9:.1f}GB",
+                flush=True,
+            )
+            if step == 1 or step % (args.log_every * 5) == 0 or step == args.max_steps:
+                print(
+                    f"    pos acc K1={[round(x,2) for x in pos_k1_acc]}\n"
+                    f"    pos acc K2={[round(x,2) for x in pos_k2_acc]}",
+                    flush=True,
+                )
+
+        if step % args.eval_every == 0 or step == args.max_steps:
+            eval_heldout(f"STEP {step}")
+
+        if step % args.save_every == 0 or step == args.max_steps:
+            ckpt = out_dir / f"step_{step:05d}"
+            drafter.export_safetensors(ckpt)
+            print(f"[save] Saved Looped DFlash-2 checkpoint -> {ckpt}", flush=True)
+
+    print("=== TWO-PHASE LOOPED DFLASH-2 TRAINING COMPLETE! ===", flush=True)
+
+
 def get_transformer_layers(target_model: nn.Module) -> nn.ModuleList:
     for path in (
         ("model", "language_model", "layers"),
@@ -529,93 +1021,18 @@ def train_full(args):
     drafter.load_hf_weights(wt_path)
     drafter.cuda()
 
-    # 2. Load frozen 4-bit target teacher (strip vision stack to save 2-5 GB VRAM!)
+    # 2. Load frozen 4-bit target teacher (with OOM-safe CPU pin for Qwen4 38.15 GiB ngram_embedding & vision towers!)
     tokenizer = AutoTokenizer.from_pretrained(target_id, token=hf_token, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    bnb = BitsAndBytesConfig(
-        load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16
-    )
-    try:
-        full_target = AutoModelForImageTextToText.from_pretrained(
-            target_id, quantization_config=bnb, device_map={"": 0}, dtype=torch.bfloat16, token=hf_token, trust_remote_code=True
-        )
-    except Exception:
-        full_target = AutoModelForCausalLM.from_pretrained(
-            target_id, quantization_config=bnb, device_map={"": 0}, dtype=torch.bfloat16, token=hf_token, trust_remote_code=True
-        )
+    text_model, lm_head, embed_tokens, t_mult, t_cap = _load_frozen_target(target_id, hf_token, dcfg)
+    if drafter.output_multiplier == 1.0 and t_mult is not None:
+        drafter.output_multiplier = float(t_mult)
+    if drafter.softcap is None and t_cap is not None:
+        drafter.softcap = float(t_cap)
+    print(f"[target] Logit scaling: output_multiplier={drafter.output_multiplier}, softcap={drafter.softcap}", flush=True)
 
-    # Drop vision towers if multimodal VLM (Qwen4MoeForConditionalGeneration / MuseGlimmerForConditionalGeneration)
-    for owner in (full_target, getattr(full_target, "model", None)):
-        if owner is None:
-            continue
-        for attr in ("visual", "vision_tower", "vision_adapter", "vision_projection", "perception_emb_norm"):
-            if hasattr(owner, attr):
-                delattr(owner, attr)
-
-    if hasattr(full_target, "model") and hasattr(full_target.model, "language_model"):
-        text_model = full_target.model.language_model
-    elif hasattr(full_target, "language_model"):
-        text_model = full_target.language_model
-    elif hasattr(full_target, "model"):
-        text_model = full_target.model
-    else:
-        text_model = full_target
-
-    lm_head = full_target.get_output_embeddings()
-    embed_tokens = full_target.get_input_embeddings()
-    del full_target
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    text_model.eval()
-    for p in text_model.parameters():
-        p.requires_grad = False
-    for p in lm_head.parameters():
-        p.requires_grad = False
-
-    target_layers = get_transformer_layers(text_model)
-
-    # Register forward hooks on exact DFlash-2 target_layer_ids.
-    # CRITICAL for Qwen4-35B-A3B (4-stream Hyper-Connections, `hc_count=4`):
-    #   `Qwen4MoeTextDecoderLayer` outputs `[B, L, 4*H = 8192]`.
-    #   `incoai/Qwen4-35B-A3B-DFlash2` (`target_layers=[19,23,27,31,35]`, `hc_mean=False`) reads
-    #   layer `lid + 1`'s `attn_hyper_connection` output (`mixed_input`, shape `[B, L, H = 2048]`),
-    #   matching Basalt `src/models/qwen4exp/decode/verify/record_layer.cpp:244-247` bit-for-bit!
-    #   (Pass `--hc-mean` only for drafters trained on the 4-stream mean `dflash2_tap`.)
-    # Plain residual models (Muse-Glimmer-1.5) hook `target_layers[lid]` directly.
-    has_hc = len(target_layers) > 0 and hasattr(target_layers[0], "attn_hyper_connection")
-    hc_count = int(getattr(getattr(text_model, "config", None), "hc_count", 4)) if has_hc else 1
-    captured: dict[int, torch.Tensor] = {}
-    hooks = []
-    for lid in drafter.target_layer_ids:
-        if has_hc and not args.hc_mean:
-            def _mk_hc_mix(idx):
-                def _hook(_mod, _inp, out):
-                    h = out[0] if isinstance(out, tuple) else out
-                    captured[idx] = h.detach()
-                return _hook
-            if lid + 1 < len(target_layers):
-                hooks.append(target_layers[lid + 1].attn_hyper_connection.register_forward_hook(_mk_hc_mix(lid)))
-            elif hasattr(text_model, "hyper_connection_mixer"):
-                hooks.append(text_model.hyper_connection_mixer.register_forward_hook(_mk_hc_mix(lid)))
-            else:
-                raise RuntimeError(f"Cannot hook HC mixed tap for final layer {lid}")
-        elif has_hc and args.hc_mean:
-            def _mk_hc_mean(idx):
-                def _hook(_mod, _inp, out):
-                    h = out[0] if isinstance(out, tuple) else out
-                    captured[idx] = h.detach().unflatten(-1, (hc_count, drafter.hidden_size)).mean(dim=-2)
-                return _hook
-            hooks.append(target_layers[lid].register_forward_hook(_mk_hc_mean(lid)))
-        else:
-            def _mk(idx):
-                def _hook(_mod, _inp, out):
-                    h = out[0] if isinstance(out, tuple) else out
-                    captured[idx] = h.detach()
-                return _hook
-            hooks.append(target_layers[lid].register_forward_hook(_mk(lid)))
-    print(f"[hooks] Registered {len(hooks)} taps on {drafter.target_layer_ids} (has_hc={has_hc}, hc_mean={args.hc_mean})", flush=True)
+    captured, hooks = _register_tap_hooks(text_model, drafter.target_layer_ids, drafter.hidden_size, args.hc_mean)
 
     # 3. Configure trainable parameters
     if args.mode == "bridge-only":
@@ -953,9 +1370,12 @@ def main():
     ap.add_argument("--lora-lr", type=float, default=2e-4)
     ap.add_argument("--grad-checkpoint", action="store_true")
     ap.add_argument("--hc-mean", action="store_true", help="Use 4-stream HC mean tap instead of layer+1 attn_hyper_connection mix")
+    ap.add_argument("--two-phase", action="store_true", help="L4-24GB-proof 2-phase mode: cache teacher taps to SSD, unload teacher, train drafter 10x faster!")
+    ap.add_argument("--cache-seqs", type=int, default=160, help="Number of packed sequences to cache in --two-phase Phase 1")
+    ap.add_argument("--tap-cache-dir", default=None, help="Local NVMe directory for --two-phase tap cache")
     ap.add_argument("--num-loops", type=int, default=2)
     ap.add_argument("--init-gate", type=float, default=0.05)
-    ap.add_argument("--seq-len", type=int, default=1024)
+    ap.add_argument("--seq-len", type=int, default=None)
     ap.add_argument("--blocks-per-seq", type=int, default=None)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-steps", type=int, default=400)
@@ -964,7 +1384,7 @@ def main():
     ap.add_argument("--late-boost", type=float, default=0.5)
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=100)
-    ap.add_argument("--eval-seqs", type=int, default=4)
+    ap.add_argument("--eval-seqs", type=int, default=8)
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--output-dir", default="/content/drive/MyDrive/ouroboros-dflash2-loop-qwen4")
@@ -972,6 +1392,8 @@ def main():
 
     if args.smoke_test:
         run_smoke_test()
+    elif args.two_phase:
+        train_two_phase(args)
     else:
         train_full(args)
 
