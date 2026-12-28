@@ -48,6 +48,8 @@ def run_local_smoke_test():
         loop_start=4,
         loop_end=8,
         max_loops=3,
+        loop_only_lora=True,
+        init_gate=0.0,
         chunk_ce_size=7,
         grad_checkpoint_loop=False,
     )
@@ -164,9 +166,13 @@ def train_full(args):
         p.requires_grad = False
     text_model.enable_input_require_grads()
 
-    # Attach LoRA to the recurrent core (and optionally prelude/coda border layers).
-    # Use an explicit regex (PEFT's layers_pattern fails on top-level `layers.<idx>` without `model.` prefix).
-    lora_layers = list(range(max(0, args.loop_start - 4), min(text_model.config.num_hidden_layers, args.loop_end + 4)))
+    # Attach LoRA to the recurrent core [loop_start..loop_end) and coda [loop_end..n_layers)
+    # In Viper-1 v2 (loop_only_lora=True), K=1 disables LoRA so K=1 stays 100% bit-identical to Stock Muse Glimmer,
+    # and LoRA only activates on k >= 2 (where layers [loop_start..n_layers) run)!
+    if args.loop_only_lora:
+        lora_layers = list(range(args.loop_start, text_model.config.num_hidden_layers))
+    else:
+        lora_layers = list(range(max(0, args.loop_start - 4), min(text_model.config.num_hidden_layers, args.loop_end + 4)))
     if args.lora_all_layers:
         target_modules = r"^(?:.*\.)?layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)|mlp\.(gate_proj|up_proj|down_proj))$"
     else:
@@ -185,6 +191,8 @@ def train_full(args):
         loop_start=args.loop_start,
         loop_end=args.loop_end,
         max_loops=args.max_loops,
+        loop_only_lora=args.loop_only_lora,
+        init_gate=args.init_gate,
         ponder_beta=args.ponder_beta,
         chunk_ce_size=args.chunk_ce,
         grad_checkpoint_loop=True,
@@ -319,17 +327,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke-test", action="store_true")
     ap.add_argument("--model", default="meta-models/Muse-Glimmer-1.5-30B")
-    ap.add_argument("--loop-start", type=int, default=16)
-    ap.add_argument("--loop-end", type=int, default=32)
+    ap.add_argument("--loop-start", type=int, default=28)
+    ap.add_argument("--loop-end", type=int, default=40)
     ap.add_argument("--max-loops", type=int, default=3)
+    ap.add_argument("--loop-only-lora", action="store_true", default=True)
+    ap.add_argument("--shared-lora", dest="loop_only_lora", action="store_false")
+    ap.add_argument("--init-gate", type=float, default=0.05)
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--batch-size", type=int, default=2)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-steps", type=int, default=300)  # 300 * 4 * 2 * 2048 = ~4.9M tokens fast PoC!
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-all-layers", action="store_true")
-    ap.add_argument("--lora-lr", type=float, default=1.5e-4)
-    ap.add_argument("--bridge-lr", type=float, default=6e-3)
+    ap.add_argument("--lora-lr", type=float, default=2e-4)
+    ap.add_argument("--bridge-lr", type=float, default=1e-2)
     ap.add_argument("--ponder-beta", type=float, default=0.0)
     ap.add_argument("--chunk-ce", type=int, default=256)
     ap.add_argument("--seed", type=int, default=42)

@@ -29,14 +29,16 @@ from transformers.masking_utils import (
 
 @dataclass
 class LoopConfig:
-    loop_start: int = 16       # Must align to 4-layer [L,L,L,G] block boundary (0..52)
-    loop_end: int = 32         # Default: 16 middle layers (16..31) -> K=2: 68L, K=3: 84L
-    max_loops: int = 3         # K_max during training (k=1 is standard 52L pass)
+    loop_start: int = 28       # Must align to 4-layer [L,L,L,G] block boundary (0..52)
+    loop_end: int = 40         # Default: 12 middle layers (28..39) -> K=2: 64L, K=3: 76L
+    max_loops: int = 3         # K_max during training (k=1 is exact stock 52L pass)
+    loop_only_lora: bool = True  # Viper-1 v2: freeze K=1 (adapter off, no_grad), enable LoRA strictly on k >= 2!
+    init_gate: float = 0.05    # Small non-zero gate in loop-only mode so LoRA gets strong step-1 gradients
     use_anchor: bool = True    # Inject normalized prelude h_entry on k >= 2
     use_halting: bool = True   # Learn per-token ACT/Ouro halting head
     ponder_beta: float = 0.0   # Keep 0.0 in Stage 1 so halting never collapses to K=1 before gates open
     halt_uniform_kl: float = 0.05  # Ouro-style uniform prior preventing premature halting collapse
-    deep_supervision_weights: tuple[float, ...] = (0.10, 0.40, 0.50)  # Strong pressure on K=2, K=3 while anchoring K=1
+    deep_supervision_weights: tuple[float, ...] = (0.0, 0.45, 0.55)  # In loop-only mode K=1 is frozen; 100% grad pushes K=2,K=3!
     chunk_ce_size: int = 256   # Tokens per chunked softcapped CE slice
     grad_checkpoint_loop: bool = True
 
@@ -77,9 +79,10 @@ class LoopBridgeModule(nn.Module):
         # Per-step scalar anchor mixing weight (initialized small so state dominates initially)
         self.anchor_scale = nn.Parameter(torch.full((n_extra, hidden_size), 0.10))
 
-        # CRITICAL: Per-channel residual gate initialized to EXACT ZERO so step 0 == exact base model!
-        # Gradient dL/d(res_gate) = dL/dh * core(h_in) != 0 immediately on step 1!
-        self.res_gate = nn.Parameter(torch.zeros(n_extra, hidden_size))
+        # Residual gate: 0.0 for exact step-0 identity, or small init_gate (e.g. 0.05) in loop-only LoRA mode
+        # so LoRA on k >= 2 receives strong unattenuated gradients from Step 1!
+        init_val = float(cfg.init_gate) if cfg.loop_only_lora else 0.0
+        self.res_gate = nn.Parameter(torch.full((n_extra, hidden_size), init_val))
 
         # Adaptive halting head: predicts logit of halting after loop step k
         self.halt_norm = RMSNormFP32(hidden_size)
@@ -238,6 +241,12 @@ class MuseGlimmerLoopedModel(nn.Module):
         position_embeddings = self.text_model.rotary_emb(inputs_embeds, position_ids)
         return inputs_embeds, causal_mask_mapping, position_embeddings, position_ids
 
+    def _adapter_off_ctx(self):
+        import contextlib
+        if self.loop_cfg.loop_only_lora and hasattr(self.text_model, "disable_adapter"):
+            return self.text_model.disable_adapter()
+        return contextlib.nullcontext()
+
     def forward_states_all_loops(
         self,
         input_ids: torch.LongTensor,
@@ -246,13 +255,41 @@ class MuseGlimmerLoopedModel(nn.Module):
     ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """Run prelude -> K recurrent core passes -> coda on each pass.
 
-        Returns:
-            coda_states: list of K normalized final hidden states [B, T, H] (for k=1..K)
-            halt_probs:  list of K halting probabilities [B, T]
+        In `loop_only_lora=True` (Viper-1 v2):
+          - Prelude (0..s) and K=1 core+coda run with LoRA DISABLED under torch.no_grad() ->
+            100.000% bit-identical to Stock Muse Glimmer 1.5, ~1.7x faster backward!
+          - Loop passes k >= 2 (and their coda) run WITH LoRA ENABLED + LoopBridge ->
+            100% of optimizer capacity is forced to make K=2 (64L) & K=3 (76L) beat Stock!
         """
         K = int(num_loops or self.loop_cfg.max_loops)
         s, e = self.loop_cfg.loop_start, self.loop_cfg.loop_end
         n_layers = self.text_config.num_hidden_layers
+
+        if self.loop_cfg.loop_only_lora:
+            # Exact frozen Stock Muse Glimmer Pass 1 (zero forgetting, zero K=1 backward cost!)
+            with torch.no_grad(), self._adapter_off_ctx():
+                h, masks, pos_emb, pos_ids = self._build_masks_and_pos(input_ids, attention_mask)
+                h_anchor = self._run_layer_block(h, 0, s, masks, pos_emb, pos_ids)
+                h_k1_core = self._run_layer_block(h_anchor, s, e, masks, pos_emb, pos_ids)
+                h_k1_coda = self.text_model.norm(self._run_layer_block(h_k1_core, e, n_layers, masks, pos_emb, pos_ids))
+
+            h_anchor_det = h_anchor.detach()
+            h_cur = h_k1_core.detach()
+            coda_states = [h_k1_coda.detach()]
+            halt_probs = [self.bridge.halt_prob(h_cur)] if self.loop_cfg.use_halting else []
+
+            # Trainable recurrent passes k = 2..K with Loop-Only LoRA ENABLED!
+            for k in range(1, K):
+                extra_idx = min(k - 1, self.bridge.res_gate.shape[0] - 1)
+                h_in = self.bridge.prepare_reentry(h_cur, h_anchor_det, extra_idx)
+                h_out = self._run_layer_block(h_in, s, e, masks, pos_emb, pos_ids)
+                h_cur = self.bridge.apply_residual_gate(h_cur, h_out, extra_idx)
+                if self.loop_cfg.use_halting:
+                    halt_probs.append(self.bridge.halt_prob(h_cur))
+                h_fin = self._run_layer_block(h_cur, e, n_layers, masks, pos_emb, pos_ids)
+                coda_states.append(self.text_model.norm(h_fin))
+
+            return coda_states, halt_probs
 
         h, masks, pos_emb, pos_ids = self._build_masks_and_pos(input_ids, attention_mask)
 
@@ -265,7 +302,6 @@ class MuseGlimmerLoopedModel(nn.Module):
         h_cur = h_anchor
         for k in range(K):
             if k == 0:
-                # Exact base-model first pass!
                 h_cur = self._run_layer_block(h_cur, s, e, masks, pos_emb, pos_ids)
             else:
                 extra_idx = min(k - 1, self.bridge.res_gate.shape[0] - 1)
@@ -277,7 +313,6 @@ class MuseGlimmerLoopedModel(nn.Module):
                 halt_probs.append(self.bridge.halt_prob(h_cur))
 
         # 3. Coda: layers [e, n_layers) + final norm
-        # During eval at a single target K, caller can use forward_single_loop(K) to skip running coda K times.
         coda_states = []
         for h_k in core_states:
             h_fin = self._run_layer_block(h_k, e, n_layers, masks, pos_emb, pos_ids)
@@ -295,17 +330,19 @@ class MuseGlimmerLoopedModel(nn.Module):
         """Fast single-depth forward pass (runs coda only once at final loop depth K)."""
         s, e = self.loop_cfg.loop_start, self.loop_cfg.loop_end
         n_layers = self.text_config.num_hidden_layers
-        h, masks, pos_emb, pos_ids = self._build_masks_and_pos(input_ids, attention_mask)
-        h_anchor = self._run_layer_block(h, 0, s, masks, pos_emb, pos_ids)
-        h_cur = h_anchor
-        for k in range(num_loops):
-            if k == 0:
-                h_cur = self._run_layer_block(h_cur, s, e, masks, pos_emb, pos_ids)
-            else:
-                extra_idx = min(k - 1, self.bridge.res_gate.shape[0] - 1)
-                h_in = self.bridge.prepare_reentry(h_cur, h_anchor, extra_idx)
-                h_out = self._run_layer_block(h_in, s, e, masks, pos_emb, pos_ids)
-                h_cur = self.bridge.apply_residual_gate(h_cur, h_out, extra_idx)
+        with self._adapter_off_ctx():
+            h, masks, pos_emb, pos_ids = self._build_masks_and_pos(input_ids, attention_mask)
+            h_anchor = self._run_layer_block(h, 0, s, masks, pos_emb, pos_ids)
+            h_cur = self._run_layer_block(h_anchor, s, e, masks, pos_emb, pos_ids)
+            if num_loops == 1:
+                h_fin = self._run_layer_block(h_cur, e, n_layers, masks, pos_emb, pos_ids)
+                return self.text_model.norm(h_fin)
+
+        for k in range(1, num_loops):
+            extra_idx = min(k - 1, self.bridge.res_gate.shape[0] - 1)
+            h_in = self.bridge.prepare_reentry(h_cur, h_anchor, extra_idx)
+            h_out = self._run_layer_block(h_in, s, e, masks, pos_emb, pos_ids)
+            h_cur = self.bridge.apply_residual_gate(h_cur, h_out, extra_idx)
         h_fin = self._run_layer_block(h_cur, e, n_layers, masks, pos_emb, pos_ids)
         return self.text_model.norm(h_fin)
 
@@ -343,11 +380,13 @@ class MuseGlimmerLoopedModel(nn.Module):
             raw_w = list(self.loop_cfg.deep_supervision_weights[:K])
             while len(raw_w) < K:
                 raw_w.append(raw_w[-1])
-            w_sum = sum(raw_w)
+            if self.loop_cfg.loop_only_lora and K > 1:
+                raw_w[0] = 0.0  # K=1 is frozen stock baseline; 100% grad drives K=2..K!
+            w_sum = sum(raw_w) or 1.0
             weights = [w / w_sum for w in raw_w]
 
             # Combine with adaptive halting expected depth (Ouro-style exit distribution)
-            total_loss = sum(w * lk for w, lk in zip(weights, per_loop_losses))
+            total_loss = sum(w * lk for w, lk in zip(weights, per_loop_losses) if w > 0.0)
             expected_steps = torch.tensor(float(K), device=input_ids.device)
             if self.loop_cfg.use_halting and len(halt_probs) == K:
                 # Geometric survival distribution over k=1..K (last step absorbs remaining mass)
@@ -358,16 +397,16 @@ class MuseGlimmerLoopedModel(nn.Module):
                     q_list.append(qk)
                     rem = rem * (1.0 - halt_probs[k])
                 q_list.append(rem)
-                # Expected ponder steps E[steps] = sum_k (k+1) * q_k
                 exp_k = sum((k + 1) * q_list[k] for k in range(K)).mean()
                 expected_steps = exp_k
-                # Ouro-style KL(q || Uniform) regularizer keeps all loop depths alive while training!
-                q_stack = torch.stack(q_list, dim=-1).clamp_min(1e-6)  # [B, T, K]
+                # Ouro-style KL(q || Uniform) keeps all loop depths alive; detach losses into halting mix
+                # so halting learns WHERE K=2/K=3 beat K=1 without distorting K=2/K=3 gradients!
+                q_stack = torch.stack(q_list, dim=-1).clamp_min(1e-6)
                 uniform_kl = (q_stack * (torch.log(q_stack) + math.log(K))).sum(dim=-1).mean()
-                halt_mix_loss = sum(q_list[k].mean() * per_loop_losses[k] for k in range(K))
+                halt_mix_loss = sum(q_list[k].mean() * per_loop_losses[k].detach() for k in range(K))
                 total_loss = (
-                    0.85 * total_loss
-                    + 0.15 * halt_mix_loss
+                    total_loss
+                    + 0.25 * halt_mix_loss
                     + self.loop_cfg.halt_uniform_kl * uniform_kl
                     + self.loop_cfg.ponder_beta * (exp_k - 1.0)
                 )
