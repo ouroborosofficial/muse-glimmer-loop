@@ -77,9 +77,21 @@ def build_rope_cos_sin(positions: torch.Tensor, head_dim: int, theta: float, dev
     return emb.cos(), emb.sin()
 
 
+def _materialize_weight(mod: nn.Module) -> torch.Tensor:
+    """Return real tensor weight even when accelerate offloaded the module to CPU (leaving mod.weight on 'meta')."""
+    w = mod.weight
+    if w.device.type == "meta":
+        hook = getattr(mod, "_hf_hook", None)
+        if hook is not None and getattr(hook, "weights_map", None) is not None and "weight" in hook.weights_map:
+            w = hook.weights_map["weight"]
+    if w.device.type == "meta":
+        raise RuntimeError(f"Weight for {type(mod).__name__} is still on meta device after checking _hf_hook.weights_map")
+    return w
+
+
 def _raw_embed(embed_tokens: nn.Module, token_ids: torch.Tensor) -> torch.Tensor:
-    """Raw un-normalized token embedding lookup (supports CPU-pinned embed_tokens to save ~2.7 GB VRAM on L4!)."""
-    w = embed_tokens.weight
+    """Raw un-normalized token embedding lookup (works on GPU OR accelerate CPU-offloaded embed_tokens!)."""
+    w = _materialize_weight(embed_tokens)
     return F.embedding(token_ids.to(w.device), w).to(token_ids.device)
 
 
@@ -543,7 +555,7 @@ def _build_target_device_map(target_id: str, hf_token: str | None) -> dict[str, 
             else:
                 dmap[f"model.language_model.layers.{i}"] = 0
         return dmap
-    # Muse-Glimmer-1.5-30B: pin vision tower + embed_tokens (2.69 GB) to CPU so L4 24GB stays at ~19 GB peak!
+    # Muse-Glimmer-1.5-30B: pin vision tower to CPU; keep embed_tokens on GPU 0 (~18.6 GB peak on L4 24GB, zero meta-offload!)
     if "muse" in mtype.lower():
         tc = cfg.get("text_config", cfg)
         n_layers = int(tc.get("num_hidden_layers", 52))
@@ -552,7 +564,7 @@ def _build_target_device_map(target_id: str, hf_token: str | None) -> dict[str, 
             "model.vision_adapter": "cpu",
             "model.vision_projection": "cpu",
             "model.perception_emb_norm": "cpu",
-            "model.language_model.embed_tokens": "cpu",
+            "model.language_model.embed_tokens": 0,
             "model.language_model.rotary_emb": 0,
             "model.language_model.norm": 0,
             "lm_head": 0,
@@ -709,7 +721,7 @@ def train_two_phase(args):
         print(f"[Phase 1] Teacher logit scale: output_multiplier={out_mult}, softcap={softcap} | Peak VRAM: {torch.cuda.max_memory_allocated()/1e9:.2f} GB", flush=True)
 
         # Save frozen lm_head weight for Phase 2 (so 30B/35B teacher can be completely freed!)
-        torch.save(lm_head.weight.detach().to(torch.bfloat16).cpu(), lm_head_file)
+        torch.save(_materialize_weight(lm_head).detach().to(torch.bfloat16).cpu(), lm_head_file)
         captured, hooks = _register_tap_hooks(text_model, target_layer_ids, H, args.hc_mean)
 
         def pick_anchors(labels: torch.Tensor, L: int, gen: torch.Generator) -> list[int]:
