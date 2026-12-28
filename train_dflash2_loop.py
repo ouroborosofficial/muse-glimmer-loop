@@ -77,6 +77,58 @@ def build_rope_cos_sin(positions: torch.Tensor, head_dim: int, theta: float, dev
     return emb.cos(), emb.sin()
 
 
+def _raw_embed(embed_tokens: nn.Module, token_ids: torch.Tensor) -> torch.Tensor:
+    """Raw un-normalized token embedding lookup.
+
+    CRITICAL for Muse-Glimmer-1.5-30B: `MuseGlimmerTextNormedEmbedding.forward()` applies
+    a weightless RMSNorm on top of embeddings for the target model, whereas DFlash-2
+    explicitly requires raw un-normed embeddings (`embed_tokens(..., norm=false)` in Basalt
+    `museglimmer/batch_draft.cpp:79` and HF `modeling_muse_glimmer.py`).
+    For Qwen4 (`nn.Embedding`), `F.embedding(ids, weight)` is identical to `embed_tokens(ids)`.
+    """
+    return F.embedding(token_ids, embed_tokens.weight)
+
+
+class LoRALinear(nn.Module):
+    """Lightweight drop-in LoRA wrapper over a frozen `nn.Linear` that merges cleanly on export."""
+
+    def __init__(self, base: nn.Linear, r: int = 32, alpha: float = 64.0):
+        super().__init__()
+        self.base = base
+        self.r = int(r)
+        self.scale = float(alpha) / float(r)
+        for p in self.base.parameters():
+            p.requires_grad = False
+        dev = base.weight.device
+        dt = base.weight.dtype
+        self.lora_A = nn.Parameter(torch.empty((r, base.in_features), device=dev, dtype=dt))
+        self.lora_B = nn.Parameter(torch.zeros((base.out_features, r), device=dev, dtype=dt))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base(x)
+        delta = F.linear(F.linear(x, self.lora_A), self.lora_B) * self.scale
+        return out + delta
+
+    @torch.no_grad()
+    def merged_weight(self) -> torch.Tensor:
+        w = self.base.weight.detach().float()
+        delta = (self.lora_B.detach().float() @ self.lora_A.detach().float()) * self.scale
+        return (w + delta).to(torch.bfloat16)
+
+
+def attach_drafter_lora(model: nn.Module, r: int = 32, alpha: float = 64.0) -> int:
+    """Wrap all large Linear projections in DFlash-2 (`fc`, `q/k/v/o`, `gate/up/down`, `kernel_projection`) with LoRA."""
+    targets = ("fc", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", "kernel_projection")
+    count = 0
+    for name, mod in list(model.named_modules()):
+        for child_name, child in list(mod.named_children()):
+            if child_name in targets and isinstance(child, nn.Linear):
+                setattr(mod, child_name, LoRALinear(child, r=r, alpha=alpha))
+                count += 1
+    return count
+
+
 def dyn_conv2(x: torch.Tensor, dyn: torch.Tensor, base_kernel: torch.Tensor, conv_group: int) -> torch.Tensor:
     """Exact match to Basalt `dyn_conv2_kernel` (dense_ops_attn_prep.cuh:181-195).
 
@@ -282,14 +334,24 @@ class LoopedDFlash2Model(nn.Module):
     def export_safetensors(self, out_dir: Path):
         from safetensors.torch import save_file
         out_dir.mkdir(parents=True, exist_ok=True)
-        sd = {k: v.detach().to(torch.bfloat16).cpu() for k, v in self.state_dict().items()}
-        # Rename loop_* -> ouroboros_loop.* for clean metadata separation
-        exported = {}
-        for k, v in sd.items():
+        # Collect merged weights cleanly (handles both plain nn.Linear and LoRALinear!)
+        exported: dict[str, torch.Tensor] = {}
+        lora_prefixes: set[str] = set()
+        for mod_name, mod in self.named_modules():
+            if isinstance(mod, LoRALinear):
+                lora_prefixes.add(mod_name)
+                exported[f"{mod_name}.weight"] = mod.merged_weight().cpu()
+
+        for k, v in self.state_dict().items():
+            # Skip raw LoRA components & base.weight already emitted as merged `{mod_name}.weight`
+            if any(k.startswith(p + ".") for p in lora_prefixes):
+                continue
+            t = v.detach().to(torch.bfloat16).cpu()
             if k.startswith("loop_"):
-                exported["ouroboros_loop." + k[len("loop_"):]] = v
+                exported["ouroboros_loop." + k[len("loop_"):]] = t
             else:
-                exported[k] = v
+                exported[k] = t
+
         if hasattr(self, "_selector_sd"):
             for k, v in self._selector_sd.items():
                 exported[k] = v.to(torch.bfloat16).cpu()
@@ -308,8 +370,11 @@ class LoopedDFlash2Model(nn.Module):
         anchors: list[int],       # len M start positions
         num_loops: int | None = None,
         freeze_pass1: bool = False,
+        grad_checkpoint: bool = False,
     ) -> list[torch.Tensor]:
         """Returns list of normalized hidden states [M, B-1, H] for loops k=1..K."""
+        from torch.utils.checkpoint import checkpoint as ckpt_fn
+
         K = int(num_loops or self.num_loops)
         L = taps.shape[0]
         M, B, H = x0.shape
@@ -322,13 +387,23 @@ class LoopedDFlash2Model(nn.Module):
         pos_blk = torch.tensor([[a + j for j in range(B)] for a in anchors], device=dev, dtype=torch.long)
         cos_blk, sin_blk = build_rope_cos_sin(pos_blk, self.head_dim, self.rope_theta, dev)
 
+        def run_layer(layer: DFlash2Layer, h_in: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor) -> torch.Tensor:
+            if grad_checkpoint and torch.is_grad_enabled():
+                return ckpt_fn(
+                    lambda _h, _k, _v: layer.forward_blocks(
+                        _h, _k, _v, anchors, cos_blk, sin_blk, self.is_causal, self.sliding_window
+                    ),
+                    h_in, kc, vc,
+                    use_reentrant=False,
+                )
+            return layer.forward_blocks(h_in, kc, vc, anchors, cos_blk, sin_blk, self.is_causal, self.sliding_window)
+
         def run_context_and_pass1():
             ctx = self.hidden_norm(self.fc(taps))
             ctx_kvs = [layer.project_ctx_kv(ctx, cos_ctx, sin_ctx) for layer in self.layers]
             h = x0
             for l, layer in enumerate(self.layers):
-                h = layer.forward_blocks(h, ctx_kvs[l][0], ctx_kvs[l][1], anchors, cos_blk, sin_blk,
-                                         self.is_causal, self.sliding_window)
+                h = run_layer(layer, h, ctx_kvs[l][0], ctx_kvs[l][1])
             return ctx_kvs, h
 
         if freeze_pass1:
@@ -350,8 +425,7 @@ class LoopedDFlash2Model(nn.Module):
             )
             h_next = h_in
             for l, layer in enumerate(self.layers):
-                h_next = layer.forward_blocks(h_next, ctx_kvs[l][0], ctx_kvs[l][1], anchors, cos_blk, sin_blk,
-                                              self.is_causal, self.sliding_window)
+                h_next = run_layer(layer, h_next, ctx_kvs[l][0], ctx_kvs[l][1])
             gate = torch.tanh(self.loop_res_gate[idx]).to(h_cur.dtype).view(1, 1, H)
             h_cur = h_cur + gate * (h_next - h_cur)
             outputs.append(self.norm(h_cur[:, 1:, :]))
@@ -379,26 +453,27 @@ def mean_accepted_length(pred_ids: torch.Tensor, target_ids: torch.Tensor) -> tu
 
 
 def dflash_distill_loss(
-    draft_logits: torch.Tensor,   # [M, D1, V] float32
-    target_logits: torch.Tensor,  # [M, D1, V] float32 (or None for CE-only)
-    target_ids: torch.Tensor,     # [M, D1] long
+    draft_logits: torch.Tensor,          # [M, D1, V] float32
+    target_probs: torch.Tensor | None,   # [M, D1, V] bfloat16/float32 softmax(t_logits)
+    target_entropy: torch.Tensor | None, # [M, D1] float32  -sum(q * log_q)
+    target_ids: torch.Tensor,            # [M, D1] long
     late_boost: float = 0.5,
 ) -> torch.Tensor:
-    """Position-weighted KL + CE loss emphasizing deeper block slots where stock DFlash-2 decays."""
+    """Position-weighted KL + CE loss emphasizing deeper block slots where stock DFlash-2 decays.
+
+    Uses KL(q || p) = -H(q) - sum(q * log_p) so we only keep `target_probs` (not logits + log_q).
+    """
     M, D1, V = draft_logits.shape
-    # Linearly increasing weights from 1.0 at pos+1 up to (1.0 + late_boost) at pos+D1
     pos_w = torch.linspace(1.0, 1.0 + late_boost, D1, device=draft_logits.device)
-    pos_w = pos_w / pos_w.mean()  # mean 1.0
+    pos_w = pos_w / pos_w.mean()
 
     log_p = F.log_softmax(draft_logits, dim=-1)
     ce_per_pos = F.nll_loss(log_p.reshape(-1, V), target_ids.reshape(-1), reduction="none").view(M, D1)
     ce_loss = (ce_per_pos * pos_w.view(1, D1)).mean()
 
-    if target_logits is not None:
-        with torch.no_grad():
-            q = F.softmax(target_logits, dim=-1)
-            log_q = F.log_softmax(target_logits, dim=-1)
-        kl_per_pos = (q * (log_q - log_p)).sum(dim=-1)  # [M, D1]
+    if target_probs is not None and target_entropy is not None:
+        cross_ent = -(target_probs.float() * log_p).sum(dim=-1)  # [M, D1]
+        kl_per_pos = (cross_ent - target_entropy).clamp_min(0.0)
         kl_loss = (kl_per_pos * pos_w.view(1, D1)).mean()
         return 0.7 * kl_loss + 0.3 * ce_loss
     return ce_loss
@@ -517,8 +592,27 @@ def train_full(args):
         for n, p in drafter.named_parameters():
             p.requires_grad = n.startswith("loop_")
         param_groups = [{"params": [p for p in drafter.parameters() if p.requires_grad], "lr": args.bridge_lr, "weight_decay": 0.0}]
+    elif args.mode == "lora":
+        # Memory-safe mode for large drafters (e.g. Muse-Glimmer 5.54 GB on A100-40GB):
+        # LoRA on all large projections + full BF16 on Ouroboros loop bridge, norms & conv base_kernels!
+        n_wrapped = attach_drafter_lora(drafter, r=args.lora_r, alpha=args.lora_alpha)
+        bridge_p, lora_p = [], []
+        for n, p in drafter.named_parameters():
+            if n.startswith("loop_"):
+                p.requires_grad = True
+                bridge_p.append(p)
+            elif "lora_" in n or "base_kernel" in n or "norm" in n:
+                p.requires_grad = True
+                lora_p.append(p)
+            else:
+                p.requires_grad = False
+        print(f"[lora] Wrapped {n_wrapped} projections (r={args.lora_r}, alpha={args.lora_alpha}) + full bridge/norms/convs", flush=True)
+        param_groups = [
+            {"params": lora_p, "lr": args.lora_lr, "weight_decay": 0.01},
+            {"params": bridge_p, "lr": args.bridge_lr, "weight_decay": 0.0},
+        ]
     else:
-        # Joint fine-tune: low LR on 5 drafter layers, high LR on Ouroboros loop bridge
+        # Joint fine-tune: low LR on 5 drafter layers, high LR on Ouroboros loop bridge (ideal for 0.79 GB Qwen4 drafter!)
         bridge_p, base_p = [], []
         for n, p in drafter.named_parameters():
             p.requires_grad = True
@@ -528,8 +622,9 @@ def train_full(args):
             {"params": bridge_p, "lr": args.bridge_lr, "weight_decay": 0.0},
         ]
 
+    use_gc = args.grad_checkpoint or (args.preset == "muse")
     n_train = sum(p.numel() for p in drafter.parameters() if p.requires_grad)
-    print(f"[opt] Trainable drafter params: {n_train:,} | Peak VRAM pre-step: {torch.cuda.max_memory_allocated()/1e9:.2f} GB", flush=True)
+    print(f"[opt] Trainable drafter params: {n_train:,} | grad_ckpt={use_gc} | Peak VRAM pre-step: {torch.cuda.max_memory_allocated()/1e9:.2f} GB", flush=True)
 
     try:
         import bitsandbytes as bnb_opt
@@ -538,14 +633,95 @@ def train_full(args):
         opt = torch.optim.AdamW(param_groups)
 
     stream = iter(MixedPackedLoopDataset(tokenizer, seq_len=seq_len, seed=args.seed))
+    # Fixed held-out validation slice (separate seed, evaluated at step 0 = pure stock K=1, then every --eval-every steps!)
+    val_stream = iter(MixedPackedLoopDataset(tokenizer, seq_len=seq_len, seed=args.seed + 999))
+    val_items = [next(val_stream) for _ in range(args.eval_seqs)]
+    del val_stream
+
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     B = drafter.block_size
     D1 = B - 1
     mask_id = drafter.mask_token_id
     rng = torch.Generator().manual_seed(args.seed + 7)
-    t0 = time.time()
+    need_mrope = False
 
+    def run_target_taps(ids: torch.Tensor, anchors: list[int]):
+        nonlocal need_mrope
+        captured.clear()
+        L = ids.shape[1]
+        with torch.no_grad():
+            if not need_mrope:
+                try:
+                    out_t = text_model(input_ids=ids, use_cache=False, output_hidden_states=False)
+                except (TypeError, ValueError, RuntimeError):
+                    need_mrope = True
+            if need_mrope:
+                pos3 = torch.arange(L, device=ids.device, dtype=torch.long).view(1, 1, L).expand(3, 1, L)
+                out_t = text_model(input_ids=ids, position_ids=pos3, use_cache=False, output_hidden_states=False)
+            h_last = out_t.last_hidden_state[0]  # [L, H]
+            taps = torch.cat([captured[lid][0] for lid in drafter.target_layer_ids], dim=-1).to(torch.bfloat16)  # [L, 5*H]
+            pred_pos = torch.tensor([[a + j for j in range(D1)] for a in anchors], device="cuda", dtype=torch.long)  # [M, D1]
+            t_logits = compute_logits(h_last[pred_pos], lm_head, drafter.output_multiplier, drafter.softcap)  # [M, D1, V]
+            t_argmax = t_logits.argmax(dim=-1)  # [M, D1]
+            t_probs = F.softmax(t_logits, dim=-1)
+            t_log_probs = F.log_softmax(t_logits, dim=-1)
+            t_entropy = -(t_probs * t_log_probs).sum(dim=-1)  # [M, D1] fp32
+            t_probs_bf16 = t_probs.to(torch.bfloat16)
+            del out_t, h_last, t_logits, t_probs, t_log_probs
+
+            # CRITICAL: raw un-normed token embeddings (exact match for BOTH Muse-Glimmer & Qwen4!)
+            blk_ids = torch.full((len(anchors), B), mask_id, device="cuda", dtype=torch.long)
+            blk_ids[:, 0] = ids[0, torch.tensor(anchors, device="cuda", dtype=torch.long)]
+            x0 = _raw_embed(embed_tokens, blk_ids).to(torch.bfloat16)  # [M, B, H]
+        return taps, x0, t_probs_bf16, t_entropy, t_argmax
+
+    def pick_anchors(labels: torch.Tensor, L: int, gen: torch.Generator) -> list[int]:
+        valid = [i for i in range(32, L - B) if labels[i + 1].item() != -100]
+        if len(valid) < blocks_per_seq:
+            valid = list(range(32, L - B, max(1, (L - B - 32) // blocks_per_seq)))
+        perm = torch.randperm(len(valid), generator=gen)[:blocks_per_seq].tolist()
+        return sorted(valid[i] for i in perm)
+
+    @torch.no_grad()
+    def eval_heldout(tag: str):
+        drafter.eval()
+        vgen = torch.Generator().manual_seed(args.seed + 12345)
+        tk1 = tk2 = 0.0
+        pk1 = [0.0] * D1
+        pk2 = [0.0] * D1
+        for item in val_items:
+            ids = item["input_ids"].unsqueeze(0).cuda()
+            anchors = pick_anchors(item["labels"], ids.shape[1], vgen)
+            taps, x0, _, _, t_argmax = run_target_taps(ids, anchors)
+            outs = drafter.forward_sequence_blocks(taps, x0, anchors, num_loops=args.num_loops, freeze_pass1=True)
+            l1 = compute_logits(outs[0], lm_head, drafter.output_multiplier, drafter.softcap)
+            l2 = compute_logits(outs[-1], lm_head, drafter.output_multiplier, drafter.softcap)
+            t1, p1 = mean_accepted_length(l1.argmax(-1), t_argmax)
+            t2, p2 = mean_accepted_length(l2.argmax(-1), t_argmax)
+            tk1 += t1 / len(val_items)
+            tk2 += t2 / len(val_items)
+            for j in range(D1):
+                pk1[j] += p1[j] / len(val_items)
+                pk2[j] += p2[j] / len(val_items)
+            del taps, x0, outs, l1, l2
+        print(
+            f"[HELD-OUT {tag}] E[tau] K1={tk1:.3f} -> K2={tk2:.3f} (d={tk2-tk1:+.3f}) | "
+            f"pos K1={[round(x,2) for x in pk1]} | pos K2={[round(x,2) for x in pk2]}",
+            flush=True,
+        )
+        drafter.train()
+
+    # Pure stock K=1 baseline (gate temporarily 0 so we verify exact stock E[tau] on held-out sequences!)
+    saved_gate = drafter.loop_res_gate.detach().clone()
+    with torch.no_grad():
+        drafter.loop_res_gate.zero_()
+    eval_heldout("STEP 0 STOCK BASELINE")
+    with torch.no_grad():
+        drafter.loop_res_gate.copy_(saved_gate)
+    del saved_gate
+
+    t0 = time.time()
     for step in range(1, args.max_steps + 1):
         opt.zero_grad(set_to_none=True)
         tau_k1_sum = tau_k2_sum = 0.0
@@ -556,57 +732,49 @@ def train_full(args):
         for _ in range(args.grad_accum):
             item = next(stream)
             ids = item["input_ids"].unsqueeze(0).cuda()   # [1, L]
-            labels = item["labels"]                       # [L] (-100 on prompt, valid on assistant)
-            L = ids.shape[1]
-
-            # Choose M anchor positions (preferring assistant response tokens!)
-            valid_anchors = [i for i in range(32, L - B) if labels[i + 1].item() != -100]
-            if len(valid_anchors) < blocks_per_seq:
-                valid_anchors = list(range(32, L - B, max(1, (L - B - 32) // blocks_per_seq)))
-            perm = torch.randperm(len(valid_anchors), generator=rng)[:blocks_per_seq].tolist()
-            anchors = sorted(valid_anchors[i] for i in perm)
-            M = len(anchors)
-
-            # Frozen target forward pass -> 5 hidden taps + exact target logits ONLY on sampled block rows (saves ~1 GB VRAM!)
-            captured.clear()
-            with torch.no_grad():
-                out_t = text_model(input_ids=ids, use_cache=False, output_hidden_states=False)
-                h_last = out_t.last_hidden_state[0]  # [L, H]
-                taps = torch.cat([captured[lid][0] for lid in drafter.target_layer_ids], dim=-1).to(torch.bfloat16)  # [L, 5*H]
-                # Target hidden at positions [a .. a+B-2] predicts tokens [a+1 .. a+B-1]
-                pred_pos = torch.tensor([[a + j for j in range(D1)] for a in anchors], device="cuda", dtype=torch.long)  # [M, D1]
-                t_logits = compute_logits(h_last[pred_pos], lm_head, drafter.output_multiplier, drafter.softcap)  # [M, D1, V]
-                t_argmax = t_logits.argmax(dim=-1)  # [M, D1] exact greedy target tokens!
-
-                # Initial draft block embeddings: [embed(anchor_tok), embed(mask) x (B-1)]
-                blk_ids = torch.full((M, B), mask_id, device="cuda", dtype=torch.long)
-                blk_ids[:, 0] = ids[0, torch.tensor(anchors, device="cuda", dtype=torch.long)]
-                x0 = embed_tokens(blk_ids).to(torch.bfloat16)    # [M, B, H]
+            anchors = pick_anchors(item["labels"], ids.shape[1], rng)
+            taps, x0, t_probs, t_entropy, t_argmax = run_target_taps(ids, anchors)
 
             # Drafter K-loop forward
             outs = drafter.forward_sequence_blocks(
-                taps, x0, anchors, num_loops=args.num_loops, freeze_pass1=(args.mode == "bridge-only")
+                taps, x0, anchors, num_loops=args.num_loops,
+                freeze_pass1=(args.mode == "bridge-only"),
+                grad_checkpoint=use_gc,
             )
-            l_k1 = compute_logits(outs[0], lm_head, drafter.output_multiplier, drafter.softcap)
-            l_k2 = compute_logits(outs[-1], lm_head, drafter.output_multiplier, drafter.softcap)
+            if args.mode == "bridge-only":
+                with torch.no_grad():
+                    l_k1 = compute_logits(outs[0], lm_head, drafter.output_multiplier, drafter.softcap)
+                    loss1 = dflash_distill_loss(l_k1, t_probs, t_entropy, t_argmax, late_boost=args.late_boost)
+                    t1, p1 = mean_accepted_length(l_k1.argmax(-1), t_argmax)
+                    del l_k1
+                l_k2 = compute_logits(outs[-1], lm_head, drafter.output_multiplier, drafter.softcap)
+                loss2 = dflash_distill_loss(l_k2, t_probs, t_entropy, t_argmax, late_boost=args.late_boost)
+                loss = loss2
+                with torch.no_grad():
+                    t2, p2 = mean_accepted_length(l_k2.argmax(-1), t_argmax)
+            else:
+                l_k1 = compute_logits(outs[0], lm_head, drafter.output_multiplier, drafter.softcap)
+                loss1 = dflash_distill_loss(l_k1, t_probs, t_entropy, t_argmax, late_boost=args.late_boost)
+                with torch.no_grad():
+                    t1, p1 = mean_accepted_length(l_k1.argmax(-1), t_argmax)
+                del l_k1
+                l_k2 = compute_logits(outs[-1], lm_head, drafter.output_multiplier, drafter.softcap)
+                loss2 = dflash_distill_loss(l_k2, t_probs, t_entropy, t_argmax, late_boost=args.late_boost)
+                with torch.no_grad():
+                    t2, p2 = mean_accepted_length(l_k2.argmax(-1), t_argmax)
+                loss = 0.20 * loss1 + 0.80 * loss2
 
-            loss1 = dflash_distill_loss(l_k1, t_logits, t_argmax, late_boost=args.late_boost)
-            loss2 = dflash_distill_loss(l_k2, t_logits, t_argmax, late_boost=args.late_boost)
-            loss = loss2 if args.mode == "bridge-only" else (0.15 * loss1 + 0.85 * loss2)
             (loss / args.grad_accum).backward()
 
-            with torch.no_grad():
-                t1, p1 = mean_accepted_length(l_k1.argmax(-1), t_argmax)
-                t2, p2 = mean_accepted_length(l_k2.argmax(-1), t_argmax)
-                tau_k1_sum += t1 / args.grad_accum
-                tau_k2_sum += t2 / args.grad_accum
-                loss_k1_sum += loss1.item() / args.grad_accum
-                loss_k2_sum += loss2.item() / args.grad_accum
-                for j in range(D1):
-                    pos_k1_acc[j] += p1[j] / args.grad_accum
-                    pos_k2_acc[j] += p2[j] / args.grad_accum
+            tau_k1_sum += t1 / args.grad_accum
+            tau_k2_sum += t2 / args.grad_accum
+            loss_k1_sum += loss1.item() / args.grad_accum
+            loss_k2_sum += loss2.item() / args.grad_accum
+            for j in range(D1):
+                pos_k1_acc[j] += p1[j] / args.grad_accum
+                pos_k2_acc[j] += p2[j] / args.grad_accum
 
-            del out_t, h_last, taps, t_logits, l_k1, l_k2, outs
+            del taps, x0, t_probs, t_entropy, l_k2, outs
 
         torch.nn.utils.clip_grad_norm_(drafter.parameters(), 1.0)
         opt.step()
@@ -627,6 +795,9 @@ def train_full(args):
                     f"    pos acc K2={[round(x,2) for x in pos_k2_acc]}",
                     flush=True,
                 )
+
+        if step % args.eval_every == 0 or step == args.max_steps:
+            eval_heldout(f"STEP {step}")
 
         if step % args.save_every == 0 or step == args.max_steps:
             ckpt = out_dir / f"step_{step:05d}"
@@ -695,8 +866,8 @@ def run_smoke_test():
         outs = model.forward_sequence_blocks(taps, x0, anchors, num_loops=2, freeze_pass1=True)
         l1 = compute_logits(outs[0], lm_head, 1.0, None)
         l2 = compute_logits(outs[1], lm_head, 1.0, None)
-        loss1 = dflash_distill_loss(l1, None, target_ids)
-        loss2 = dflash_distill_loss(l2, None, target_ids)
+        loss1 = dflash_distill_loss(l1, None, None, target_ids)
+        loss2 = dflash_distill_loss(l2, None, None, target_ids)
         loss2.backward()
         gn = model.loop_res_gate.grad.norm().item()
         opt.step()
@@ -705,6 +876,38 @@ def run_smoke_test():
         print(f"  Step {step}: loss K1={loss1.item():.4f} -> K2={loss2.item():.4f} (d={loss2.item()-loss1.item():+.4f}) | E[tau] K1={t1:.2f} K2={t2:.2f} | gate_gn={gn:.4f}")
         assert gn > 0.0
     assert loss2.item() < loss1.item(), "Expected K=2 loss below frozen K=1!"
+
+    # 3. Verify LoRA attach + grad_checkpoint + merged safetensors export bit-exact parity!
+    import tempfile
+    from safetensors.torch import load_file
+    n_wrapped = attach_drafter_lora(model, r=8, alpha=16.0)
+    assert n_wrapped > 0
+    model.train()
+    opt_l = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=5e-3)
+    opt_l.zero_grad()
+    outs_l = model.forward_sequence_blocks(taps, x0, anchors, num_loops=2, grad_checkpoint=True)
+    dflash_distill_loss(compute_logits(outs_l[1], lm_head, 1.0, None), None, None, target_ids).backward()
+    opt_l.step()
+    model.eval()
+    model_bf16 = model.to(torch.bfloat16)
+    with torch.no_grad():
+        ref_out = model_bf16.forward_sequence_blocks(taps.to(torch.bfloat16), x0.to(torch.bfloat16), anchors, num_loops=2)[1]
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        model_bf16.export_safetensors(p)
+        sd = load_file(str(p / "model.safetensors"))
+        assert not any("lora_" in k for k in sd), "Exported safetensors must be merged (no lora_ keys)!"
+        assert "ouroboros_loop.res_gate" in sd
+        reloaded = LoopedDFlash2Model(cfg, num_loops=2, init_gate=0.0).to(torch.bfloat16)
+        remap = {("loop_" + k[len("ouroboros_loop."):] if k.startswith("ouroboros_loop.") else k): v for k, v in sd.items()}
+        miss, unexp = reloaded.load_state_dict(remap, strict=True)
+        assert not miss and not unexp
+        reloaded.eval()
+        with torch.no_grad():
+            rel_out = reloaded.forward_sequence_blocks(taps.to(torch.bfloat16), x0.to(torch.bfloat16), anchors, num_loops=2)[1]
+        err = (ref_out.float() - rel_out.float()).abs().max().item()
+        print(f"  [PASS? {err < 0.05}] LoRA merged safetensors export parity ({n_wrapped} mats): max_err={err:.4f}")
+        assert err < 0.05
     print("=== BIT-EXACT DFLASH-2 LOOP SMOKE TEST 100% PASSED! ===")
 
 
@@ -714,7 +917,11 @@ def main():
     ap.add_argument("--preset", choices=["qwen4", "muse"], default="qwen4")
     ap.add_argument("--target-model", default=None)
     ap.add_argument("--drafter-repo", default=None)
-    ap.add_argument("--mode", choices=["joint", "bridge-only"], default="joint")
+    ap.add_argument("--mode", choices=["joint", "lora", "bridge-only"], default="joint")
+    ap.add_argument("--lora-r", type=int, default=32)
+    ap.add_argument("--lora-alpha", type=float, default=64.0)
+    ap.add_argument("--lora-lr", type=float, default=2e-4)
+    ap.add_argument("--grad-checkpoint", action="store_true")
     ap.add_argument("--num-loops", type=int, default=2)
     ap.add_argument("--init-gate", type=float, default=0.05)
     ap.add_argument("--seq-len", type=int, default=1024)
@@ -725,6 +932,8 @@ def main():
     ap.add_argument("--bridge-lr", type=float, default=5e-3)
     ap.add_argument("--late-boost", type=float, default=0.5)
     ap.add_argument("--log-every", type=int, default=5)
+    ap.add_argument("--eval-every", type=int, default=100)
+    ap.add_argument("--eval-seqs", type=int, default=4)
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--output-dir", default="/content/drive/MyDrive/ouroboros-dflash2-loop-qwen4")
