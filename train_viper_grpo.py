@@ -213,8 +213,9 @@ def run_local_smoke_test():
         p.requires_grad = False
     for p in lm_head.parameters():
         p.requires_grad = False
+    text_model.enable_input_require_grads()
     text_model = get_peft_model(text_model, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "o_proj", "down_proj"]))
-    lcfg = LoopConfig(loop_start=4, loop_end=8, max_loops=2, loop_only_lora=True, init_gate=0.1, grad_checkpoint_loop=False)
+    lcfg = LoopConfig(loop_start=4, loop_end=8, max_loops=2, loop_only_lora=True, init_gate=0.1, grad_checkpoint_loop=True)
     model = MuseGlimmerLoopedModel(text_model, lm_head, lcfg)
 
     prompt = [5, 11, 23, 42, 7]

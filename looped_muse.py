@@ -449,10 +449,14 @@ class MuseGlimmerLoopedModel(nn.Module):
         each loop pass maintains its own isolated KV cache for 30x faster generation!
         Supports left-padded batched generation via explicit `attention_mask` + `position_ids`.
         """
+        import contextlib
         s, e = self.loop_cfg.loop_start, self.loop_cfg.loop_end
         n_layers = self.text_config.num_hidden_layers
         c0 = loop_caches[0] if loop_caches is not None else None
-        with self._adapter_off_ctx():
+        # In loop_only_lora mode, Pass 1 has LoRA disabled (exact frozen Stock K=1). Wrap Pass 1 in no_grad()
+        # so torch.utils.checkpoint never records adapter-off activations and then recomputes them with LoRA ON!
+        pass1_ctx = torch.no_grad() if self.loop_cfg.loop_only_lora else contextlib.nullcontext()
+        with pass1_ctx, self._adapter_off_ctx():
             h, masks, pos_emb, pos_ids, cpos = self._build_masks_and_pos(
                 input_ids, attention_mask, past_key_values=c0, past_seen=past_seen, position_ids=position_ids
             )
@@ -461,6 +465,9 @@ class MuseGlimmerLoopedModel(nn.Module):
             if num_loops == 1:
                 h_fin = self._run_layer_block(h_cur, e, n_layers, masks, pos_emb, pos_ids, past_key_values=c0, cache_position=cpos)
                 return self.text_model.norm(h_fin)
+        if self.loop_cfg.loop_only_lora:
+            h_anchor = h_anchor.detach()
+            h_cur = h_cur.detach()
 
         for k in range(1, num_loops):
             ck = loop_caches[k] if loop_caches is not None else None
