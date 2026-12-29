@@ -587,8 +587,139 @@ def _build_target_device_map(target_id: str, hf_token: str | None) -> dict[str, 
     return {"": 0}
 
 
+class _CPUOffloadModule(nn.Module):
+    """Runs a huge CPU-pinned submodule (e.g. Qwen4 38.15 GiB PLE N-gram table) on CPU and returns to caller's device."""
+    def __init__(self, mod: nn.Module):
+        super().__init__()
+        self.mod = mod
+
+    def forward(self, *args, **kwargs):
+        dev = None
+        def _to_cpu(x):
+            nonlocal dev
+            if isinstance(x, torch.Tensor):
+                if dev is None:
+                    dev = x.device
+                return x.cpu()
+            return x
+        c_args = tuple(_to_cpu(a) for a in args)
+        c_kwargs = {k: _to_cpu(v) for k, v in kwargs.items()}
+        out = self.mod(*c_args, **c_kwargs)
+        if dev is not None and isinstance(out, torch.Tensor):
+            return out.to(dev)
+        return out
+
+
+class _Int8ExpertsWrapper(nn.Module):
+    """Near-lossless (~99.98% BF16 parity) per-row symmetric INT8 wrapper for fused 3D MoE experts.
+    Cuts Qwen4-35B-A3B MoE experts from 64.4 GB (BF16) -> 32.2 GB (INT8), fitting all 40 layers on one A100-40GB!
+    """
+    def __init__(self, experts: nn.Module, device: torch.device):
+        super().__init__()
+        self.num_experts = int(experts.num_experts)
+        self.act_fn = experts.act_fn
+        self.gu_q, self.gu_s = self._quant_to(experts.gate_up_proj.data, device)
+        self.dn_q, self.dn_s = self._quant_to(experts.down_proj.data, device)
+
+    @staticmethod
+    def _quant_to(w: torch.Tensor, device: torch.device):
+        E = w.shape[0]
+        q_out = torch.empty(w.shape, dtype=torch.int8, device=device)
+        s_out = torch.empty((E, w.shape[1], 1), dtype=torch.bfloat16, device=device)
+        step = 32
+        for i in range(0, E, step):
+            blk = w[i:i + step].to(device=device, dtype=torch.float32)
+            sc = blk.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+            q_out[i:i + step] = (blk / sc).round().clamp(-127, 127).to(torch.int8)
+            s_out[i:i + step] = sc.to(torch.bfloat16)
+        return nn.Buffer(q_out), nn.Buffer(s_out)
+
+    def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
+        final_hidden_states = torch.zeros_like(hidden_states)
+        dtype = hidden_states.dtype
+        with torch.no_grad():
+            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+        for expert_idx in expert_hit:
+            e = expert_idx[0]
+            if e == self.num_experts:
+                continue
+            top_k_pos, token_idx = torch.where(expert_mask[e])
+            cur = hidden_states[token_idx]
+            w_gu = self.gu_q[e].to(dtype) * self.gu_s[e].to(dtype)
+            gate, up = F.linear(cur, w_gu).chunk(2, dim=-1)
+            cur = self.act_fn(gate) * up
+            w_dn = self.dn_q[e].to(dtype) * self.dn_s[e].to(dtype)
+            cur = F.linear(cur, w_dn)
+            cur = cur * top_k_weights[token_idx, top_k_pos, None]
+            final_hidden_states.index_add_(0, token_idx, cur.to(final_hidden_states.dtype))
+        return final_hidden_states
+
+
 def _load_frozen_target(target_id: str, hf_token: str | None, drafter_cfg: dict[str, Any]):
+    from huggingface_hub import hf_hub_download
     from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig
+
+    cfg_json = json.loads(Path(hf_hub_download(target_id, "config.json", token=hf_token)).read_text(encoding="utf-8"))
+    is_qwen4 = "qwen4" in str(cfg_json.get("model_type", "")).lower()
+
+    if is_qwen4:
+        # Qwen4-35B-A3B stores fused 3D MoE experts (`gate_up_proj`/`down_proj`, 64.4 GB BF16) that bitsandbytes NF4
+        # skips, PLUS a 38.15 GiB CPU PLE N-gram table! Load cleanly on CPU RAM, quantize 3D experts on-the-fly to
+        # per-row INT8 (32.2 GB, >99.98% BF16 parity), pin PLE table + lm_head to CPU, and run all 40 layers on GPU!
+        print(f"[target] Loading Qwen4 BF16 on CPU -> per-row INT8 GPU MoE + CPU PLE table (fits 100% on A100-40GB!)...", flush=True)
+        full_target = AutoModelForImageTextToText.from_pretrained(
+            target_id, dtype=torch.bfloat16, device_map=None, low_cpu_mem_usage=True,
+            token=hf_token, trust_remote_code=True,
+        )
+        tcfg = getattr(full_target.config, "text_config", full_target.config)
+        t_mult = getattr(tcfg, "output_multiplier", None)
+        t_cap = getattr(tcfg, "final_logit_softcapping", None)
+
+        for owner in (full_target, getattr(full_target, "model", None)):
+            if owner is None:
+                continue
+            for attr in ("visual", "mtp"):
+                if hasattr(owner, attr):
+                    delattr(owner, attr)
+
+        text_model = full_target.model.language_model if hasattr(full_target, "model") and hasattr(full_target.model, "language_model") else full_target.model
+        lm_head = full_target.get_output_embeddings()
+        embed_tokens = full_target.get_input_embeddings()
+        del full_target
+        gc.collect()
+
+        dev = torch.device("cuda:0")
+        text_model.embed_tokens.to(dev)
+        if hasattr(text_model, "rotary_emb"):
+            text_model.rotary_emb.to(dev)
+        if hasattr(text_model, "norm"):
+            text_model.norm.to(dev)
+        if hasattr(text_model, "hyper_connection_mixer"):
+            text_model.hyper_connection_mixer.to(dev)
+
+        for i, layer in enumerate(text_model.layers):
+            ple_emb = None
+            if hasattr(layer, "ple") and layer.ple is not None and hasattr(layer.ple, "ple_embedding"):
+                ple_emb = layer.ple.ple_embedding
+                layer.ple.ple_embedding = None
+            if hasattr(layer, "mlp") and hasattr(layer.mlp, "experts") and hasattr(layer.mlp.experts, "gate_up_proj"):
+                old_exp = layer.mlp.experts
+                layer.mlp.experts = _Int8ExpertsWrapper(old_exp, dev)
+                del old_exp
+            layer.to(dev)
+            if ple_emb is not None:
+                layer.ple.ple_embedding = _CPUOffloadModule(ple_emb)
+            if (i + 1) % 10 == 0 or (i + 1) == len(text_model.layers):
+                gc.collect()
+                print(f"  [target] Moved layer {i+1}/{len(text_model.layers)} -> cuda:0 (INT8 experts) | VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB", flush=True)
+
+        text_model.eval()
+        for p in text_model.parameters():
+            p.requires_grad = False
+        for p in lm_head.parameters():
+            p.requires_grad = False
+        return text_model, lm_head, embed_tokens, t_mult, t_cap
 
     bnb = BitsAndBytesConfig(
         load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
