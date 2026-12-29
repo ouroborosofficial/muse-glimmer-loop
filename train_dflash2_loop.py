@@ -440,7 +440,7 @@ class LoopedDFlash2Model(nn.Module):
 
 
 def compute_logits(h: torch.Tensor, lm_head: nn.Module, output_multiplier: float, softcap: float | None) -> torch.Tensor:
-    logits = lm_head(h).float() * output_multiplier
+    logits = lm_head(h.to(lm_head.weight.device)).float() * output_multiplier
     if softcap is not None and softcap > 0:
         logits = softcap * torch.tanh(logits / softcap)
     return logits
@@ -534,17 +534,24 @@ def _build_target_device_map(target_id: str, hf_token: str | None) -> dict[str, 
         dmap: dict[str, Any] = {
             "model.visual": "cpu",
             "mtp": "cpu",
-            "model.language_model.embed_tokens": "cpu",
+            "model.language_model.embed_tokens": 0,
             "model.language_model.rotary_emb": 0,
             "model.language_model.norm": 0,
             "model.language_model.hyper_connection_mixer": 0,
-            "lm_head": 0,
+            "lm_head": "cpu" if (torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory < 55e9) else 0,
         }
-        # Put all 40 decoder layers on GPU 0, EXCEPT the 38.15 GiB CPU N-gram table inside PLE layer(s)!
+        # Put decoder layers on GPU 0, EXCEPT:
+        #   - the 38.15 GiB CPU N-gram table inside PLE layer(s), AND
+        #   - the last 5 layers (35..39) + lm_head on CPU when VRAM < 55 GB
+        #     so 40 GB A100 stays safely around ~34 GB VRAM (0 OOM!) while keeping embed_tokens on GPU 0!
+        gpu_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if torch.cuda.is_available() else 80.0
+        cpu_tail_start = max(35, n_layers - 5) if gpu_gb < 55.0 else n_layers
         ple_ids = set(tc.get("ple_layer_ids") or [])
         ple_indices = set(ple_ids) | {i - 1 for i in ple_ids if i > 0} | {1}
         for i in range(n_layers):
-            if i in ple_indices:
+            if i >= cpu_tail_start:
+                dmap[f"model.language_model.layers.{i}"] = "cpu"
+            elif i in ple_indices:
                 dmap[f"model.language_model.layers.{i}.attn_hyper_connection"] = 0
                 dmap[f"model.language_model.layers.{i}.linear_attn"] = 0
                 dmap[f"model.language_model.layers.{i}.self_attn"] = 0
@@ -725,8 +732,11 @@ def train_two_phase(args):
         softcap = float(softcap) if softcap is not None else (float(t_cap) if t_cap is not None else None)
         print(f"[Phase 1] Teacher logit scale: output_multiplier={out_mult}, softcap={softcap} | Peak VRAM: {torch.cuda.max_memory_allocated()/1e9:.2f} GB", flush=True)
 
-        # Save frozen lm_head weight for Phase 2 (so 30B/35B teacher can be completely freed!)
+        # Save frozen lm_head + embed_tokens weights for Phase 2 & Pass-2 probes (so 30B/35B teacher can be completely freed!)
         torch.save(_materialize_weight(lm_head).detach().to(torch.bfloat16).cpu(), lm_head_file)
+        embed_file = cache_dir / "embed_tokens.pt"
+        if not embed_file.is_file():
+            torch.save(_materialize_weight(embed_tokens).detach().to(torch.bfloat16).cpu(), embed_file)
         captured, hooks = _register_tap_hooks(text_model, target_layer_ids, H, args.hc_mean)
 
         def pick_anchors(labels: torch.Tensor, L: int, gen: torch.Generator) -> list[int]:
@@ -760,8 +770,8 @@ def train_two_phase(args):
                         pos3 = torch.arange(L, device=ids.device, dtype=torch.long).view(1, 1, L).expand(3, 1, L)
                         out_t = text_model(input_ids=ids, position_ids=pos3, use_cache=False, output_hidden_states=False)
                     h_last = out_t.last_hidden_state[0]
-                    taps = torch.cat([captured[lid][0] for lid in target_layer_ids], dim=-1).to(torch.bfloat16)
-                    pred_pos = torch.tensor([[a + j for j in range(D1)] for a in anchors], device="cuda", dtype=torch.long)
+                    taps = torch.cat([captured[lid][0].cpu() for lid in target_layer_ids], dim=-1).to(torch.bfloat16)
+                    pred_pos = torch.tensor([[a + j for j in range(D1)] for a in anchors], device=h_last.device, dtype=torch.long)
                     t_logits = compute_logits(h_last[pred_pos], lm_head, out_mult, softcap)
                     t_argmax = t_logits.argmax(dim=-1)
                     top_vals, top_ids = torch.topk(t_logits, k=K_TOP, dim=-1)
@@ -1134,8 +1144,8 @@ def train_full(args):
                 pos3 = torch.arange(L, device=ids.device, dtype=torch.long).view(1, 1, L).expand(3, 1, L)
                 out_t = text_model(input_ids=ids, position_ids=pos3, use_cache=False, output_hidden_states=False)
             h_last = out_t.last_hidden_state[0]  # [L, H]
-            taps = torch.cat([captured[lid][0] for lid in drafter.target_layer_ids], dim=-1).to(torch.bfloat16)  # [L, 5*H]
-            pred_pos = torch.tensor([[a + j for j in range(D1)] for a in anchors], device="cuda", dtype=torch.long)  # [M, D1]
+            taps = torch.cat([captured[lid][0].to(h_last.device) for lid in drafter.target_layer_ids], dim=-1).to(torch.bfloat16)  # [L, 5*H]
+            pred_pos = torch.tensor([[a + j for j in range(D1)] for a in anchors], device=h_last.device, dtype=torch.long)  # [M, D1]
             t_logits = compute_logits(h_last[pred_pos], lm_head, t_out_mult, t_softcap)  # [M, D1, V]
             t_argmax = t_logits.argmax(dim=-1)  # [M, D1]
             t_probs = F.softmax(t_logits, dim=-1)
