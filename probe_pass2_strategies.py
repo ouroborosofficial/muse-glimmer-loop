@@ -172,7 +172,7 @@ def main():
         report(f"Oracle-embed prefix m={m} (upper bnd)", preds)
 
     # 3. Zero-Shot Fixed Prefix Unmasking: unmask slots 1..m with Pass-1's OWN argmax!
-    for m in (1, 2, 3, 4, 5, 6, 8, D1):
+    for m in sorted(set(x for x in (1, 2, 3, 4, 5, 6, 8, D1) if x <= D1)):
         preds_keep = []
         preds_full = []
         for rec, h1_raw, ctx_kvs, pred1, conf1 in pass1_cache:
