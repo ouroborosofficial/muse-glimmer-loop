@@ -346,6 +346,7 @@ def run_rft(args):
                     pad_id=tok.pad_token_id,
                     temperature=args.temperature,
                     top_p=0.95,
+                    stop_when_done_frac=args.stop_done_frac,
                 )
                 dt_b = time.time() - t_b
                 tot_gen = sum(len(g) for g in gens)
@@ -543,12 +544,14 @@ def main():
     ap.add_argument("--domains", default="math,stem,code", help="Verifiable domains: math,stem,code")
     ap.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh"], default="medium",
                     help="medium=32 fits cleanly under max_new=3072 (high=256 often thinks >4096 tokens!)")
-    ap.add_argument("--target-traces", type=int, default=250, help="Number of hard self-verified traces to harvest")
-    ap.add_argument("--n-samples", type=int, default=4, help="Best-of-N rollouts per problem during harvest")
-    ap.add_argument("--probs-per-batch", type=int, default=4, help="Problems in parallel (batch_size = probs * N = 16)")
-    ap.add_argument("--max-new", type=int, default=3072)
-    ap.add_argument("--temperature", type=float, default=0.7)
-    ap.add_argument("--keep-easy", action="store_true", help="Also keep problems where Stock got N/N right")
+    ap.add_argument("--target-traces", type=int, default=120, help="Number of self-verified traces to harvest")
+    ap.add_argument("--n-samples", type=int, default=2, help="Best-of-N rollouts per problem during harvest")
+    ap.add_argument("--probs-per-batch", type=int, default=16, help="Problems in parallel (16 x 2 = bs 32 saturates A100-80GB!)")
+    ap.add_argument("--max-new", type=int, default=2560)
+    ap.add_argument("--temperature", type=float, default=1.0, help="Matches Muse-Glimmer generation_config.json (1.0)")
+    ap.add_argument("--stop-done-frac", type=float, default=0.85, help="Stop harvest batch early once this fraction finished (avoids 2 stragglers stalling 30 finished seqs!)")
+    ap.add_argument("--keep-easy", action="store_true", default=True, help="Keep verified Olympiad/PhD/Code traces even when Stock gets N/N (default True for Stage-A warmup)")
+    ap.add_argument("--hard-only", dest="keep_easy", action="store_false", help="Drop problems where Stock gets N/N")
     ap.add_argument("--seq-len", type=int, default=4096)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--epochs", type=int, default=3)

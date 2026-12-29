@@ -482,6 +482,7 @@ class MuseGlimmerLoopedModel(nn.Module):
         pad_id: int = 0,
         temperature: float = 0.0,
         top_p: float = 1.0,
+        stop_when_done_frac: float = 1.0,
     ) -> tuple[list[list[int]], list[bool]]:
         """Left-padded batched generation with isolated per-loop DynamicCache!
 
@@ -574,6 +575,8 @@ class MuseGlimmerLoopedModel(nn.Module):
                             out_toks[i].append(int(tid))
 
                 if all(finished):
+                    break
+                if stop_when_done_frac < 1.0 and (sum(finished) / bsz) >= stop_when_done_frac:
                     break
 
                 past_seen += cur_in.shape[1]

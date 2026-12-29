@@ -520,7 +520,7 @@ def main():
     ap.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh"], default="medium")
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--kl-beta", type=float, default=0.04)
-    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--chunk-ce", type=int, default=128)
     ap.add_argument("--max-steps", type=int, default=100)
     ap.add_argument("--save-every", type=int, default=25)
