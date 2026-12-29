@@ -32,6 +32,7 @@ from pathlib import Path
 
 import torch
 
+from code_verifier import verify_code_item
 from eval_viper_suite import (
     build_prompt_ids,
     extract_last_boxed,
@@ -44,52 +45,64 @@ from eval_viper_suite import (
 from looped_muse import LoopConfig, MuseGlimmerLoopedModel
 
 
-def stream_verifiable_questions(seed: int):
-    """Stream ONLY questions + ground-truth answers (ZERO external teacher traces!).
+def stream_verifiable_questions(seed: int, domains: str = "math,stem,code"):
+    """Stream ONLY questions + ground-truth verifiers (ZERO external teacher traces!).
 
     Mix:
       - `nvidia/Nemotron-RL-math-OpenMathReasoning` (Olympiad / competition math, exact verified answers)
       - `m-a-p/SuperGPQA` filtered strictly to `difficulty == 'hard'` (10-option PhD STEM!)
+      - `open-r1/verifiable-coding-problems-python_decontaminated` (real Python unit tests!)
       - `allenai/Dolci-Think-RL-32B` (short verifiable math/logic answers)
     """
     from datasets import load_dataset
 
+    want = set(d.strip().lower() for d in domains.split(",") if d.strip())
     streams = []
-    # 1. Hard competition math (questions + answers ONLY)
-    try:
-        ds = load_dataset("nvidia/Nemotron-RL-math-OpenMathReasoning", split="train", streaming=True).shuffle(seed=seed, buffer_size=512)
-        it = iter(ds)
-        first = next(it)
-        streams.append(("math", itertools.chain([first], it)))
-        print("[rft-q] Connected verifiable question stream: nvidia/Nemotron-RL-math-OpenMathReasoning", flush=True)
-    except Exception as e:
-        print(f"[rft-q] Skip Nemotron-RL-math: {e}", flush=True)
+    if "math" in want:
+        try:
+            ds = load_dataset("nvidia/Nemotron-RL-math-OpenMathReasoning", split="train", streaming=True).shuffle(seed=seed, buffer_size=512)
+            it = iter(ds)
+            first = next(it)
+            streams.append(("math", itertools.chain([first], it)))
+            print("[rft-q] Connected verifiable question stream: nvidia/Nemotron-RL-math-OpenMathReasoning", flush=True)
+        except Exception as e:
+            print(f"[rft-q] Skip Nemotron-RL-math: {e}", flush=True)
 
-    # 2. Hard PhD 10-option STEM (SuperGPQA difficulty=='hard', questions + letters ONLY)
-    try:
-        ds = load_dataset("m-a-p/SuperGPQA", split="train", streaming=True).shuffle(seed=seed + 1, buffer_size=512)
-        it = iter(ds)
-        first = next(it)
-        streams.append(("supergpqa", itertools.chain([first], it)))
-        print("[rft-q] Connected verifiable question stream: m-a-p/SuperGPQA (difficulty=='hard')", flush=True)
-    except Exception as e:
-        print(f"[rft-q] Skip SuperGPQA: {e}", flush=True)
+        try:
+            ds = load_dataset("allenai/Dolci-Think-RL-32B", split="train", streaming=True).shuffle(seed=seed + 2, buffer_size=512)
+            it = iter(ds)
+            first = next(it)
+            streams.append(("dolci", itertools.chain([first], it)))
+            print("[rft-q] Connected verifiable question stream: allenai/Dolci-Think-RL-32B", flush=True)
+        except Exception as e:
+            print(f"[rft-q] Skip Dolci-Think-RL: {e}", flush=True)
 
-    # 3. Dolci-Think-RL verifiable short-answer prompts
-    try:
-        ds = load_dataset("allenai/Dolci-Think-RL-32B", split="train", streaming=True).shuffle(seed=seed + 2, buffer_size=512)
-        it = iter(ds)
-        first = next(it)
-        streams.append(("dolci", itertools.chain([first], it)))
-        print("[rft-q] Connected verifiable question stream: allenai/Dolci-Think-RL-32B", flush=True)
-    except Exception as e:
-        print(f"[rft-q] Skip Dolci-Think-RL: {e}", flush=True)
+    if "stem" in want:
+        try:
+            ds = load_dataset("m-a-p/SuperGPQA", split="train", streaming=True).shuffle(seed=seed + 1, buffer_size=512)
+            it = iter(ds)
+            first = next(it)
+            streams.append(("supergpqa", itertools.chain([first], it)))
+            print("[rft-q] Connected verifiable question stream: m-a-p/SuperGPQA (difficulty=='hard')", flush=True)
+        except Exception as e:
+            print(f"[rft-q] Skip SuperGPQA: {e}", flush=True)
+
+    if "code" in want:
+        try:
+            ds = load_dataset("open-r1/verifiable-coding-problems-python_decontaminated", split="train", streaming=True).shuffle(seed=seed + 3, buffer_size=512)
+            it = iter(ds)
+            first = next(it)
+            streams.append(("code", itertools.chain([first], it)))
+            print("[rft-q] Connected verifiable CODE stream: open-r1/verifiable-coding-problems-python_decontaminated", flush=True)
+        except Exception as e:
+            print(f"[rft-q] Skip verifiable-coding: {e}", flush=True)
 
     if not streams:
         raise RuntimeError("No verifiable question streams available!")
 
     rng = random.Random(seed)
-    weights = [0.50 if tag == "math" else (0.35 if tag == "supergpqa" else 0.15) for tag, _ in streams]
+    wmap = {"math": 0.35, "code": 0.35, "supergpqa": 0.20, "dolci": 0.10}
+    weights = [wmap.get(tag, 0.2) for tag, _ in streams]
     while True:
         idx = rng.choices(range(len(streams)), weights=weights, k=1)[0]
         tag, it = streams[idx]
@@ -115,6 +128,30 @@ def stream_verifiable_questions(seed: int):
             ans = str(row.get("answer_letter") or "").strip().upper()
             if ans in letters:
                 yield {"kind": "mcqa", "letters": letters, "question": q, "gt": ans, "source": "supergpqa_hard"}
+        elif tag == "code":
+            q = str(row.get("problem") or row.get("prompt") or "").strip()
+            vi = row.get("verification_info") or {}
+            if isinstance(vi, str):
+                try:
+                    vi = json.loads(vi)
+                except Exception:
+                    vi = {}
+            tcs = vi.get("test_cases") or []
+            if not q or not tcs:
+                continue
+            fn_name = str(tcs[0].get("fn_name") or "").strip()
+            tc_type = str(tcs[0].get("type") or "stdin_stdout").lower()
+            is_fn = bool(fn_name) or ("func" in tc_type)
+            if is_fn and not fn_name:
+                continue
+            spec = {
+                "mode": "functional" if is_fn else "stdin",
+                "fn_name": fn_name,
+                "cases": tcs[:12],
+                "max_cases": 12,
+                "timeout_s": 3.0,
+            }
+            yield {"kind": "code", "letters": "", "question": q, "spec": spec, "gt": "", "source": "openr1_verifiable_code"}
         else:
             gt = row.get("ground_truth")
             ans = str(gt[0] if isinstance(gt, list) and gt else (gt or "")).strip()
@@ -127,6 +164,9 @@ def verify_rollout(text: str, item: dict, hit_max_new: bool) -> bool:
     """Strictly verify correctness AND clean completion (no truncated mid-thought garbage!)."""
     if hit_max_new:
         return False
+    if item["kind"] == "code":
+        ok, _ = verify_code_item(text, item["spec"], stop_on_fail=True)
+        return ok
     body = extract_user_channel(text)
     if not extract_last_boxed(body):
         return False
@@ -212,7 +252,11 @@ def run_rft(args):
     tok = AutoTokenizer.from_pretrained(args.model)
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
-    eos_ids = tuple(set(x for x in (tok.eos_token_id, tok.convert_tokens_to_ids("<|eot|>")) if isinstance(x, int) and x >= 0))
+    eos_ids = tuple(set(
+        x for x in (tok.eos_token_id, tok.convert_tokens_to_ids("<|eot|>"), 200001, 200008)
+        if isinstance(x, int) and x >= 0
+    ))
+    print(f"[tok] pad_id={tok.pad_token_id} | eos_ids={eos_ids} | reasoning_effort={args.reasoning_effort}", flush=True)
 
     vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
     use_bf16 = (args.precision == "bf16") or (args.precision == "auto" and vram_gib >= 70.0)
@@ -242,8 +286,124 @@ def run_rft(args):
         p.requires_grad = False
     for p in lm_head.parameters():
         p.requires_grad = False
-    text_model.enable_input_require_grads()
 
+    loop_cfg = LoopConfig(
+        loop_start=args.loop_start,
+        loop_end=args.loop_end,
+        max_loops=args.max_loops,
+        loop_only_lora=True,
+        init_gate=args.init_gate,
+        kl_beta=args.kl_beta,
+        ponder_beta=0.0,
+        chunk_ce_size=args.chunk_ce,
+        grad_checkpoint_loop=True,
+    )
+    # Build raw Stock wrapper FIRST (before PEFT) so Phase-1 harvesting runs at full native cuBLAS speed
+    # with ZERO PEFT Python wrapper overhead on all 364 linear layers!
+    model = MuseGlimmerLoopedModel(text_model, lm_head, loop_cfg).to("cuda")
+
+    # ---------------- PHASE 1: HARVEST STOCK K=1 SELF-VERIFIED TRACES ----------------
+    traces: list[dict] = []
+    if trace_file.is_file():
+        for line in trace_file.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                traces.append(json.loads(line))
+        print(f"[Phase 1] Loaded {len(traces)} existing self-verified traces from {trace_file}", flush=True)
+
+    if len(traces) < args.target_traces:
+        print(
+            f"[Phase 1] Harvesting {args.target_traces - len(traces)} more self-verified traces from raw Stock K=1 "
+            f"(domains={args.domains} | effort={args.reasoning_effort} | probs_per_batch={args.probs_per_batch} x N={args.n_samples} = bs {args.probs_per_batch * args.n_samples})...",
+            flush=True,
+        )
+        q_stream = stream_verifiable_questions(args.seed + len(traces), domains=args.domains)
+        model.eval()
+        probs_seen = 0
+        batch_num = 0
+        t_h = time.time()
+
+        with trace_file.open("a", encoding="utf-8") as fout:
+            while len(traces) < args.target_traces:
+                batch_num += 1
+                batch_items = []
+                batch_prompts = []
+                while len(batch_items) < args.probs_per_batch:
+                    item = next(q_stream)
+                    ptxt = format_eval_prompt(item["question"], item["kind"], item["letters"] or "ABCD")
+                    pids = build_prompt_ids(tok, ptxt, args.reasoning_effort)
+                    if len(pids) > 1024:
+                        continue
+                    batch_items.append((item, pids))
+                    for _ in range(args.n_samples):
+                        batch_prompts.append(pids)
+
+                t_b = time.time()
+                gens, hits = model.generate_batched(
+                    batch_prompts,
+                    num_loops=1,  # 100% pure Stock Muse-Glimmer-1.5-30B (52L)!
+                    max_new=args.max_new,
+                    eos_ids=eos_ids,
+                    pad_id=tok.pad_token_id,
+                    temperature=args.temperature,
+                    top_p=0.95,
+                )
+                dt_b = time.time() - t_b
+                tot_gen = sum(len(g) for g in gens)
+                n_trunc = sum(1 for h in hits if h)
+                n_zero = n_hard = n_easy = 0
+
+                kept_now = 0
+                for b_idx, (item, pids) in enumerate(batch_items):
+                    probs_seen += 1
+                    lo = b_idx * args.n_samples
+                    sub_g = gens[lo : lo + args.n_samples]
+                    sub_h = hits[lo : lo + args.n_samples]
+                    ok_traces = []
+                    for g_ids, trunc in zip(sub_g, sub_h):
+                        txt = tok.decode(g_ids, skip_special_tokens=False)
+                        if verify_rollout(txt, item, trunc):
+                            ok_traces.append(g_ids)
+                    pass_rate = len(ok_traces) / args.n_samples
+                    if not ok_traces:
+                        n_zero += 1
+                        continue
+                    if len(ok_traces) == args.n_samples:
+                        n_easy += 1
+                        if not args.keep_easy:
+                            continue
+                    else:
+                        n_hard += 1
+                    # Pick the cleanest (shortest verified) correct trace
+                    ok_traces.sort(key=len)
+                    eot_id = tok.convert_tokens_to_ids("<|eot|>")
+                    stop_tok = eot_id if (isinstance(eot_id, int) and eot_id >= 0) else tok.eos_token_id
+                    for g_ids in ok_traces[:1]:
+                        rec = {
+                            "source": item["source"],
+                            "pass_rate": round(pass_rate, 3),
+                            "prompt_ids": pids,
+                            "completion_ids": g_ids + ([stop_tok] if stop_tok is not None else []),
+                        }
+                        traces.append(rec)
+                        fout.write(json.dumps(rec) + "\n")
+                        kept_now += 1
+                        if len(traces) >= args.target_traces:
+                            break
+                    if len(traces) >= args.target_traces:
+                        break
+                fout.flush()
+                print(
+                    f"  [Phase 1] harvested {len(traces)}/{args.target_traces} (+{kept_now} | probs={probs_seen} | "
+                    f"0/N={n_zero} hard={n_hard} easy={n_easy} | trunc={n_trunc}/{len(gens)} | "
+                    f"avg_tok={tot_gen/max(1,len(gens)):.0f} ({tot_gen/max(1e-3,dt_b):.0f} tok/s) | {time.time()-t_h:.0f}s)",
+                    flush=True,
+                )
+                if batch_num == 1 and kept_now == 0 and gens:
+                    sample_tail = tok.decode(gens[0][-120:], skip_special_tokens=False).replace("\n", "\\n")
+                    print(f"  [diag sample0 trunc={hits[0]} len={len(gens[0])}] ...{sample_tail[-220:]}", flush=True)
+
+    # ---------------- ATTACH PEFT LORA NOW FOR PHASE 2 TRAINING ----------------
+    text_model.enable_input_require_grads()
     if args.resume_ckpt:
         rc = Path(args.resume_ckpt)
         text_model = PeftModel.from_pretrained(text_model, str(rc / "lora_adapter"), is_trainable=True)
@@ -258,105 +418,12 @@ def run_rft(args):
         )
         text_model = get_peft_model(text_model, lora_cfg)
     text_model.print_trainable_parameters()
-
-    loop_cfg = LoopConfig(
-        loop_start=args.loop_start,
-        loop_end=args.loop_end,
-        max_loops=args.max_loops,
-        loop_only_lora=True,
-        init_gate=args.init_gate,
-        kl_beta=args.kl_beta,
-        ponder_beta=0.0,
-        chunk_ce_size=args.chunk_ce,
-        grad_checkpoint_loop=True,
-    )
-    model = MuseGlimmerLoopedModel(text_model, lm_head, loop_cfg).to("cuda")
+    model.text_model = text_model
+    if hasattr(model, "_cached_tuner_layers"):
+        delattr(model, "_cached_tuner_layers")
     if args.resume_ckpt and (Path(args.resume_ckpt) / "loop_bridge.pt").is_file():
         model.bridge.load_state_dict(torch.load(Path(args.resume_ckpt) / "loop_bridge.pt", map_location="cuda"))
     model.bridge.to(device="cuda", dtype=torch.float32)
-
-    # ---------------- PHASE 1: HARVEST STOCK K=1 SELF-VERIFIED TRACES ----------------
-    traces: list[dict] = []
-    if trace_file.is_file():
-        for line in trace_file.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                traces.append(json.loads(line))
-        print(f"[Phase 1] Loaded {len(traces)} existing self-verified traces from {trace_file}", flush=True)
-
-    if len(traces) < args.target_traces:
-        print(
-            f"[Phase 1] Harvesting {args.target_traces - len(traces)} more self-verified traces from Stock K=1 "
-            f"(probs_per_batch={args.probs_per_batch} x N={args.n_samples} = bs {args.probs_per_batch * args.n_samples})...",
-            flush=True,
-        )
-        q_stream = stream_verifiable_questions(args.seed + len(traces))
-        model.eval()
-        probs_seen = 0
-        t_h = time.time()
-
-        with trace_file.open("a", encoding="utf-8") as fout:
-            while len(traces) < args.target_traces:
-                batch_items = []
-                batch_prompts = []
-                while len(batch_items) < args.probs_per_batch:
-                    item = next(q_stream)
-                    ptxt = format_eval_prompt(item["question"], item["kind"], item["letters"] or "ABCD")
-                    pids = build_prompt_ids(tok, ptxt, args.reasoning_effort)
-                    if len(pids) > 1024:
-                        continue
-                    batch_items.append((item, pids))
-                    for _ in range(args.n_samples):
-                        batch_prompts.append(pids)
-
-                gens, hits = model.generate_batched(
-                    batch_prompts,
-                    num_loops=1,  # 100% pure Stock Muse-Glimmer-1.5-30B (52L)!
-                    max_new=args.max_new,
-                    eos_ids=eos_ids,
-                    pad_id=tok.pad_token_id,
-                    temperature=args.temperature,
-                    top_p=0.95,
-                )
-
-                kept_now = 0
-                for b_idx, (item, pids) in enumerate(batch_items):
-                    probs_seen += 1
-                    lo = b_idx * args.n_samples
-                    sub_g = gens[lo : lo + args.n_samples]
-                    sub_h = hits[lo : lo + args.n_samples]
-                    ok_traces = []
-                    for g_ids, trunc in zip(sub_g, sub_h):
-                        txt = tok.decode(g_ids, skip_special_tokens=False)
-                        if verify_rollout(txt, item, trunc):
-                            ok_traces.append(g_ids)
-                    pass_rate = len(ok_traces) / args.n_samples
-                    # Skip trivial 100% easy problems unless --keep-easy is passed (focus on hard boundary!)
-                    if not ok_traces:
-                        continue
-                    if (not args.keep_easy) and len(ok_traces) == args.n_samples:
-                        continue
-                    # Pick the cleanest (shortest verified) correct trace (or up to 2 distinct correct traces)
-                    ok_traces.sort(key=len)
-                    for g_ids in ok_traces[:1]:
-                        rec = {
-                            "source": item["source"],
-                            "pass_rate": round(pass_rate, 3),
-                            "prompt_ids": pids,
-                            "completion_ids": g_ids + ([tok.eos_token_id] if tok.eos_token_id is not None else []),
-                        }
-                        traces.append(rec)
-                        fout.write(json.dumps(rec) + "\n")
-                        kept_now += 1
-                        if len(traces) >= args.target_traces:
-                            break
-                    if len(traces) >= args.target_traces:
-                        break
-                fout.flush()
-                print(
-                    f"  [Phase 1] harvested {len(traces)}/{args.target_traces} verified hard traces "
-                    f"(+{kept_now} this batch | probs_seen={probs_seen} | {time.time()-t_h:.0f}s)",
-                    flush=True,
-                )
 
     # ---------------- PHASE 2: KL-ANCHORED LOOPED SFT ON SELF-VERIFIED TRACES ----------------
     print(f"\n[Phase 2] Training Viper-1.5 Looped K=2..{args.max_loops} on {len(traces)} self-verified traces ({args.epochs} epochs)...", flush=True)
@@ -473,8 +540,10 @@ def main():
     ap.add_argument("--lora-lr", type=float, default=1e-4)
     ap.add_argument("--bridge-lr", type=float, default=5e-3)
     ap.add_argument("--kl-beta", type=float, default=0.05)
-    ap.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh"], default="high")
-    ap.add_argument("--target-traces", type=int, default=400, help="Number of hard self-verified traces to harvest")
+    ap.add_argument("--domains", default="math,stem,code", help="Verifiable domains: math,stem,code")
+    ap.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh"], default="medium",
+                    help="medium=32 fits cleanly under max_new=3072 (high=256 often thinks >4096 tokens!)")
+    ap.add_argument("--target-traces", type=int, default=250, help="Number of hard self-verified traces to harvest")
     ap.add_argument("--n-samples", type=int, default=4, help="Best-of-N rollouts per problem during harvest")
     ap.add_argument("--probs-per-batch", type=int, default=4, help="Problems in parallel (batch_size = probs * N = 16)")
     ap.add_argument("--max-new", type=int, default=3072)

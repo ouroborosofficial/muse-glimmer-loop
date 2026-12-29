@@ -297,7 +297,10 @@ def train_grpo(args):
     tok = AutoTokenizer.from_pretrained(args.model)
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
-    eos_ids = tuple(set(x for x in (tok.eos_token_id, tok.convert_tokens_to_ids("<|eot|>")) if isinstance(x, int) and x >= 0))
+    eos_ids = tuple(set(
+        x for x in (tok.eos_token_id, tok.convert_tokens_to_ids("<|eot|>"), 200001, 200008)
+        if isinstance(x, int) and x >= 0
+    ))
 
     vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
     use_bf16 = (args.precision == "bf16") or (args.precision == "auto" and vram_gib >= 70.0)
@@ -514,7 +517,7 @@ def main():
     ap.add_argument("--max-train-seq", type=int, default=3584)
     ap.add_argument("--precision", choices=["auto", "bf16", "4bit"], default="auto",
                     help="auto uses pure BF16 on >=70 GiB GPUs (A100-80GB / H100 / G4) and 4-bit NF4 on 40 GB GPUs")
-    ap.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh"], default="high")
+    ap.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh"], default="medium")
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--kl-beta", type=float, default=0.04)
     ap.add_argument("--temperature", type=float, default=0.8)

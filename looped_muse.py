@@ -337,9 +337,29 @@ class MuseGlimmerLoopedModel(nn.Module):
 
     def _adapter_off_ctx(self):
         import contextlib
-        if self.loop_cfg.loop_only_lora and hasattr(self.text_model, "disable_adapter"):
+        if not self.loop_cfg.loop_only_lora or not hasattr(self.text_model, "disable_adapter"):
+            return contextlib.nullcontext()
+        # Cache PEFT tuner layers once to avoid walking 1,200+ submodules per token during decoding!
+        if not hasattr(self, "_cached_tuner_layers"):
+            self._cached_tuner_layers = [
+                m for m in self.text_model.modules() if hasattr(m, "enable_adapters") and hasattr(m, "_disable_adapters")
+            ]
+        layers = self._cached_tuner_layers
+        if not layers:
             return self.text_model.disable_adapter()
-        return contextlib.nullcontext()
+
+        @contextlib.contextmanager
+        def _fast_off():
+            prev = [m._disable_adapters for m in layers]
+            for m in layers:
+                m._disable_adapters = True
+            try:
+                yield
+            finally:
+                for m, p in zip(layers, prev):
+                    m._disable_adapters = p
+
+        return _fast_off()
 
     def forward_states_all_loops(
         self,
@@ -497,9 +517,25 @@ class MuseGlimmerLoopedModel(nn.Module):
         cur_in = input_ids
         cur_pos_arg = pos_ids
 
-        for _ in range(max_new):
-            if use_amp:
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        # When num_loops == 1, disable adapters ONCE outside the decode loop (zero per-token toggle overhead!)
+        import contextlib
+        outer_ctx = self._adapter_off_ctx() if num_loops == 1 else contextlib.nullcontext()
+        with outer_ctx:
+            for _ in range(max_new):
+                if use_amp:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        h = self.forward_single_loop(
+                            cur_in,
+                            attention_mask=attn_mask,
+                            num_loops=num_loops,
+                            loop_caches=caches,
+                            past_seen=past_seen,
+                            position_ids=cur_pos_arg,
+                        )[:, -1, :]
+                        logits = self.lm_head(h).float() * self.output_multiplier
+                        if self.softcap > 0:
+                            logits = self.softcap * torch.tanh(logits / self.softcap)
+                else:
                     h = self.forward_single_loop(
                         cur_in,
                         attention_mask=attn_mask,
@@ -511,53 +547,41 @@ class MuseGlimmerLoopedModel(nn.Module):
                     logits = self.lm_head(h).float() * self.output_multiplier
                     if self.softcap > 0:
                         logits = self.softcap * torch.tanh(logits / self.softcap)
-            else:
-                h = self.forward_single_loop(
-                    cur_in,
-                    attention_mask=attn_mask,
-                    num_loops=num_loops,
-                    loop_caches=caches,
-                    past_seen=past_seen,
-                    position_ids=cur_pos_arg,
-                )[:, -1, :]
-                logits = self.lm_head(h).float() * self.output_multiplier
-                if self.softcap > 0:
-                    logits = self.softcap * torch.tanh(logits / self.softcap)
 
-            if temperature > 0.0:
-                scaled = logits / float(temperature)
-                if top_p < 1.0:
-                    sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
-                    probs = F.softmax(sorted_logits, dim=-1)
-                    cum = probs.cumsum(dim=-1)
-                    remove = cum > float(top_p)
-                    remove[..., 1:] = remove[..., :-1].clone()
-                    remove[..., 0] = False
-                    sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
-                    nxt_sorted = torch.multinomial(F.softmax(sorted_logits, dim=-1), num_samples=1)
-                    nxt = sorted_idx.gather(-1, nxt_sorted).squeeze(-1)
-                else:
-                    nxt = torch.multinomial(F.softmax(scaled, dim=-1), num_samples=1).squeeze(-1)
-            else:
-                nxt = logits.argmax(dim=-1)
-
-            nxt_list = nxt.tolist()
-            for i, tid in enumerate(nxt_list):
-                if not finished[i]:
-                    if tid in eos_set:
-                        finished[i] = True
+                if temperature > 0.0:
+                    scaled = logits / float(temperature)
+                    if top_p < 1.0:
+                        sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
+                        probs = F.softmax(sorted_logits, dim=-1)
+                        cum = probs.cumsum(dim=-1)
+                        remove = cum > float(top_p)
+                        remove[..., 1:] = remove[..., :-1].clone()
+                        remove[..., 0] = False
+                        sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+                        nxt_sorted = torch.multinomial(F.softmax(sorted_logits, dim=-1), num_samples=1)
+                        nxt = sorted_idx.gather(-1, nxt_sorted).squeeze(-1)
                     else:
-                        out_toks[i].append(int(tid))
+                        nxt = torch.multinomial(F.softmax(scaled, dim=-1), num_samples=1).squeeze(-1)
+                else:
+                    nxt = logits.argmax(dim=-1)
 
-            if all(finished):
-                break
+                nxt_list = nxt.tolist()
+                for i, tid in enumerate(nxt_list):
+                    if not finished[i]:
+                        if tid in eos_set:
+                            finished[i] = True
+                        else:
+                            out_toks[i].append(int(tid))
 
-            past_seen += cur_in.shape[1]
-            cur_in = nxt.unsqueeze(1)
-            step_mask = torch.tensor([[0 if finished[i] else 1] for i in range(bsz)], device=dev, dtype=torch.long)
-            attn_mask = torch.cat([attn_mask, step_mask], dim=1)
-            cur_pos = cur_pos + step_mask
-            cur_pos_arg = cur_pos
+                if all(finished):
+                    break
+
+                past_seen += cur_in.shape[1]
+                cur_in = nxt.unsqueeze(1)
+                step_mask = torch.tensor([[0 if finished[i] else 1] for i in range(bsz)], device=dev, dtype=torch.long)
+                attn_mask = torch.cat([attn_mask, step_mask], dim=1)
+                cur_pos = cur_pos + step_mask
+                cur_pos_arg = cur_pos
 
         hit_max = [not f for f in finished]
         return out_toks, hit_max

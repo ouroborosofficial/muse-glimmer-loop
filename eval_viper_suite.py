@@ -32,12 +32,12 @@ from looped_muse import LoopConfig, MuseGlimmerLoopedModel, chunked_softcapped_c
 
 def extract_user_channel(text: str) -> str:
     """Extract Muse-Glimmer-1.5's final `to=user` channel if present (ignoring `to=self` scratchpad)."""
-    marker = "assistant to=user"
-    if marker in text:
-        tail = text.rsplit(marker, 1)[-1]
-        if "<|message|>" in tail:
-            tail = tail.split("<|message|>", 1)[-1]
-        return tail.strip()
+    for marker in ("assistant to=user", "to=user<|message|>"):
+        if marker in text:
+            tail = text.rsplit(marker, 1)[-1]
+            if "<|message|>" in tail:
+                tail = tail.split("<|message|>", 1)[-1]
+            return tail.strip()
     if "</think>" in text:
         return text.rsplit("</think>", 1)[-1].strip()
     return text
@@ -276,6 +276,37 @@ def load_frontier_suites(args) -> dict[str, dict]:
         except Exception as e:
             print(f"[warn] bigcodebench load failed: {e}", flush=True)
 
+    if "hle" in want:
+        loaded_hle = False
+        for repo, spl in (("cais/hle-diamond", "test"), ("cais/hle", "test"), ("skylenage-ai/HLE-Verified", "train")):
+            try:
+                ds = load_dataset(repo, split=spl, streaming=True)
+                items = []
+                for r in ds:
+                    if r.get("image") or r.get("image_preview"):
+                        continue
+                    if repo == "skylenage-ai/HLE-Verified":
+                        if str(r.get("Verified_Classes", "")).lower().find("gold") == -1:
+                            continue
+                        if str(r.get("problem_is_valid", "1")) != "1" or str(r.get("answer_is_valid", "1")) != "1":
+                            continue
+                    q = str(r.get("question") or "").strip()
+                    ans = str(r.get("answer") or "").strip()
+                    if not q or not ans or len(ans) > 64:
+                        continue
+                    items.append((q, "", ans))
+                    if len(items) >= args.n_gpqa:
+                        break
+                if items:
+                    suites["hle_text"] = {"kind": "math", "items": items}
+                    print(f"[eval] Loaded {len(items)} text-only HLE items from {repo}", flush=True)
+                    loaded_hle = True
+                    break
+            except Exception as e:
+                print(f"[warn] hle load from {repo} failed: {type(e).__name__}: {str(e)[:80]}", flush=True)
+        if not loaded_hle:
+            print("[warn] All HLE sources failed", flush=True)
+
     return suites
 
 
@@ -348,8 +379,8 @@ def main():
     ap.add_argument("--smoke-test", action="store_true")
     ap.add_argument("--ckpt", default=None, help="Path to saved step_XXXXX checkpoint dir")
     ap.add_argument("--model", default="meta-models/Muse-Glimmer-1.5-30B")
-    ap.add_argument("--suites", default="aime26,aime25,math500,gpqa,lcb,bigcodebench",
-                    help="Comma-separated: aime26,aime25,math500,gpqa,supergpqa,lcb,bigcodebench")
+    ap.add_argument("--suites", default="aime26,aime25,gpqa,lcb,bigcodebench,hle",
+                    help="Comma-separated: aime26,aime25,math500,gpqa,supergpqa,lcb,bigcodebench,hle")
     ap.add_argument("--ks", default="1,2", help="Loop depths to compare (e.g. 1,2 or 1,2,3)")
     ap.add_argument("--n-math", type=int, default=50)
     ap.add_argument("--n-aime", type=int, default=30)
@@ -384,7 +415,10 @@ def main():
     tok = AutoTokenizer.from_pretrained(args.model)
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
-    eos_ids = tuple(set(x for x in (tok.eos_token_id, tok.convert_tokens_to_ids("<|eot|>")) if isinstance(x, int) and x >= 0))
+    eos_ids = tuple(set(
+        x for x in (tok.eos_token_id, tok.convert_tokens_to_ids("<|eot|>"), 200001, 200008)
+        if isinstance(x, int) and x >= 0
+    ))
 
     vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
     use_bf16 = (args.precision == "bf16") or (args.precision == "auto" and vram_gib >= 70.0)
