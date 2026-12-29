@@ -209,18 +209,32 @@ def run_local_smoke_test():
 
 def train_grpo(args):
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    from peft import PeftModel
+    from peft import LoraConfig, PeftModel, get_peft_model
     from transformers import AutoTokenizer, BitsAndBytesConfig, MuseGlimmerForConditionalGeneration
 
-    ckpt = Path(args.init_ckpt)
-    meta = json.loads((ckpt / "loop_config.json").read_text(encoding="utf-8"))
-    valid_fields = set(LoopConfig.__dataclass_fields__.keys())
-    lcfg = LoopConfig(**{k: v for k, v in meta["loop_config"].items() if k in valid_fields})
-    lcfg.grad_checkpoint_loop = True
+    if args.from_scratch:
+        ckpt = None
+        lcfg = LoopConfig(
+            loop_start=args.loop_start,
+            loop_end=args.loop_end,
+            max_loops=max(2, args.train_k),
+            loop_only_lora=True,
+            init_gate=args.init_gate,
+            kl_beta=args.kl_beta,
+            ponder_beta=0.0,
+            chunk_ce_size=args.chunk_ce,
+            grad_checkpoint_loop=True,
+        )
+    else:
+        ckpt = Path(args.init_ckpt)
+        meta = json.loads((ckpt / "loop_config.json").read_text(encoding="utf-8"))
+        valid_fields = set(LoopConfig.__dataclass_fields__.keys())
+        lcfg = LoopConfig(**{k: v for k, v in meta["loop_config"].items() if k in valid_fields})
+        lcfg.grad_checkpoint_loop = True
 
     print(
-        f"=== OUROBOROS VIPER-1.5 STAGE-B GRPO RL ===\n"
-        f"Init ckpt: {ckpt} | K_train={args.train_k} (vs Frozen Stock K=1 ref!) | G={args.group_size} | "
+        f"=== OUROBOROS VIPER-1.5 {'ZERO-TEACHER LOOP-GRPO (FROM SCRATCH)' if args.from_scratch else 'STAGE-B GRPO RL'} ===\n"
+        f"Init ckpt: {ckpt or 'STOCK K=1 (ZERO-TEACHER!)'} | K_train={args.train_k} (vs Frozen Stock K=1 ref!) | G={args.group_size} | "
         f"max_new={args.max_new} | kl_beta={args.kl_beta} | lr={args.lr}",
         flush=True,
     )
@@ -250,9 +264,20 @@ def train_grpo(args):
         p.requires_grad = False
     text_model.enable_input_require_grads()
 
-    text_model = PeftModel.from_pretrained(text_model, str(ckpt / "lora_adapter"), is_trainable=True)
-    model = MuseGlimmerLoopedModel(text_model, lm_head, lcfg).to("cuda")
-    model.bridge.load_state_dict(torch.load(ckpt / "loop_bridge.pt", map_location="cuda"))
+    if args.from_scratch:
+        idx_pat = "|".join(str(i) for i in range(lcfg.loop_start, text_model.config.num_hidden_layers))
+        lora_cfg = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_r * 2,
+            lora_dropout=0.05,
+            target_modules=rf"^(?:.*\.)?layers\.({idx_pat})\.(self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)|mlp\.(gate_proj|up_proj|down_proj))$",
+        )
+        text_model = get_peft_model(text_model, lora_cfg)
+        model = MuseGlimmerLoopedModel(text_model, lm_head, lcfg).to("cuda")
+    else:
+        text_model = PeftModel.from_pretrained(text_model, str(ckpt / "lora_adapter"), is_trainable=True)
+        model = MuseGlimmerLoopedModel(text_model, lm_head, lcfg).to("cuda")
+        model.bridge.load_state_dict(torch.load(ckpt / "loop_bridge.pt", map_location="cuda"))
     model.bridge.to(device="cuda", dtype=torch.float32)
 
     try:
@@ -390,8 +415,13 @@ def train_grpo(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke-test", action="store_true")
-    ap.add_argument("--init-ckpt", default=None, help="SFT Viper checkpoint to warm-start GRPO from")
+    ap.add_argument("--from-scratch", action="store_true", help="Viper-Zero mode: skip SFT entirely and train K=2 straight from Stock K=1!")
+    ap.add_argument("--init-ckpt", default=None, help="RFT/SFT Viper checkpoint to warm-start GRPO from")
     ap.add_argument("--model", default="meta-models/Muse-Glimmer-1.5-30B")
+    ap.add_argument("--loop-start", type=int, default=28)
+    ap.add_argument("--loop-end", type=int, default=40)
+    ap.add_argument("--init-gate", type=float, default=0.05)
+    ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--train-k", type=int, default=2)
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--max-new", type=int, default=3072)
@@ -410,8 +440,8 @@ def main():
     if args.smoke_test:
         run_local_smoke_test()
     else:
-        if not args.init_ckpt:
-            raise ValueError("--init-ckpt is required for GRPO training")
+        if (not args.from_scratch) and (not args.init_ckpt):
+            raise ValueError("Pass --init-ckpt or --from-scratch for GRPO training")
         train_grpo(args)
 
 
