@@ -287,6 +287,8 @@ def main():
     ap.add_argument("--n-gpqa", type=int, default=50)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--max-new", type=int, default=4096)
+    ap.add_argument("--precision", choices=["auto", "bf16", "4bit"], default="auto",
+                    help="auto uses pure BF16 on >=70 GiB GPUs (A100-80GB / H100 / G4) and 4-bit NF4 on 40 GB GPUs")
     ap.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh"], default="high")
     ap.add_argument("--out", default="viper1_eval_suite.json")
     args = ap.parse_args()
@@ -314,15 +316,24 @@ def main():
         tok.pad_token = tok.eos_token
     eos_ids = tuple(set(x for x in (tok.eos_token_id, tok.convert_tokens_to_ids("<|eot|>")) if isinstance(x, int) and x >= 0))
 
-    qcfg = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.bfloat16,
-    )
-    full = MuseGlimmerForConditionalGeneration.from_pretrained(
-        args.model, quantization_config=qcfg, device_map={"": 0}, dtype=torch.bfloat16
-    )
+    vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
+    use_bf16 = (args.precision == "bf16") or (args.precision == "auto" and vram_gib >= 70.0)
+    if use_bf16:
+        print(f"[load] GPU VRAM={vram_gib:.1f} GiB -> Loading PURE UNQUANTIZED BF16 {args.model} (zero 4-bit quant loss!)", flush=True)
+        full = MuseGlimmerForConditionalGeneration.from_pretrained(
+            args.model, device_map={"": 0}, dtype=torch.bfloat16
+        )
+    else:
+        print(f"[load] GPU VRAM={vram_gib:.1f} GiB -> Loading 4-bit NF4 {args.model}", flush=True)
+        qcfg = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+        full = MuseGlimmerForConditionalGeneration.from_pretrained(
+            args.model, quantization_config=qcfg, device_map={"": 0}, dtype=torch.bfloat16
+        )
     for attr in ("vision_tower", "vision_adapter", "vision_projection", "perception_emb_norm"):
         if hasattr(full.model, attr):
             delattr(full.model, attr)
@@ -330,6 +341,7 @@ def main():
     lm_head = full.lm_head
     del full
     torch.cuda.empty_cache()
+    print(f"[load] Ready ({'BF16' if use_bf16 else '4-bit NF4'}) | VRAM allocated: {torch.cuda.memory_allocated()/(1024**3):.2f} GiB", flush=True)
 
     model = MuseGlimmerLoopedModel(text_model, lm_head, lcfg).to("cuda")
     model.bridge.load_state_dict(torch.load(ckpt / "loop_bridge.pt", map_location="cuda"))

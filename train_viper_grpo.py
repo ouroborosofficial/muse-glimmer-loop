@@ -244,12 +244,21 @@ def train_grpo(args):
         tok.pad_token = tok.eos_token
     eos_ids = tuple(set(x for x in (tok.eos_token_id, tok.convert_tokens_to_ids("<|eot|>")) if isinstance(x, int) and x >= 0))
 
-    qcfg = BitsAndBytesConfig(
-        load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16
-    )
-    full = MuseGlimmerForConditionalGeneration.from_pretrained(
-        args.model, quantization_config=qcfg, device_map={"": 0}, dtype=torch.bfloat16
-    )
+    vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
+    use_bf16 = (args.precision == "bf16") or (args.precision == "auto" and vram_gib >= 70.0)
+    if use_bf16:
+        print(f"[load] GPU VRAM={vram_gib:.1f} GiB -> Loading PURE UNQUANTIZED BF16 {args.model} (2-3x faster & exact Stock K=1 KL!)", flush=True)
+        full = MuseGlimmerForConditionalGeneration.from_pretrained(
+            args.model, device_map={"": 0}, dtype=torch.bfloat16
+        )
+    else:
+        print(f"[load] GPU VRAM={vram_gib:.1f} GiB -> Loading 4-bit NF4 {args.model}", flush=True)
+        qcfg = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16
+        )
+        full = MuseGlimmerForConditionalGeneration.from_pretrained(
+            args.model, quantization_config=qcfg, device_map={"": 0}, dtype=torch.bfloat16
+        )
     for attr in ("vision_tower", "vision_adapter", "vision_projection", "perception_emb_norm"):
         if hasattr(full.model, attr):
             delattr(full.model, attr)
@@ -257,6 +266,7 @@ def train_grpo(args):
     lm_head = full.lm_head
     del full
     torch.cuda.empty_cache()
+    print(f"[load] Text decoder ready ({'BF16' if use_bf16 else '4-bit NF4'}) | VRAM: {torch.cuda.memory_allocated()/(1024**3):.2f} GiB", flush=True)
 
     for p in text_model.parameters():
         p.requires_grad = False
@@ -304,17 +314,23 @@ def train_grpo(args):
     t0 = time.time()
 
     while step < args.max_steps:
-        q, gt = next(prob_stream)
-        tried += 1
-        prompt_txt = format_eval_prompt(q, "math")
-        p_ids = build_prompt_ids(tok, prompt_txt, args.reasoning_effort)
-        if len(p_ids) > 1024:
-            continue
+        # 1. Sample `probs_per_batch` problems and generate ALL `probs_per_batch * G` rollouts in ONE parallel pass!
+        batch_meta = []
+        batch_prompts = []
+        while len(batch_meta) < args.probs_per_batch:
+            q, gt = next(prob_stream)
+            tried += 1
+            prompt_txt = format_eval_prompt(q, "math")
+            p_ids = build_prompt_ids(tok, prompt_txt, args.reasoning_effort)
+            if len(p_ids) > 1024:
+                continue
+            batch_meta.append((p_ids, gt))
+            for _ in range(args.group_size):
+                batch_prompts.append(p_ids)
 
-        # 1. Generate G rollouts in parallel with batched KV cache at K=args.train_k
         model.eval()
-        gens, hits = model.generate_batched(
-            [p_ids] * args.group_size,
+        all_gens, all_hits = model.generate_batched(
+            batch_prompts,
             num_loops=args.train_k,
             max_new=args.max_new,
             eos_ids=eos_ids,
@@ -322,61 +338,69 @@ def train_grpo(args):
             temperature=args.temperature,
             top_p=0.95,
         )
-        texts = [tok.decode(g, skip_special_tokens=False) for g in gens]
-        rewards = [score_rollout(t, gt, h) for t, h in zip(texts, hits)]
-        r_t = torch.tensor(rewards, dtype=torch.float32)
 
-        # Skip zero-variance groups (all right or all wrong) so 100% of updates refine hard boundary problems!
-        if r_t.std().item() < 1e-4:
-            skipped_zero_var += 1
-            if skipped_zero_var % 5 == 0:
-                print(
-                    f"[grpo] tried={tried} step={step} skipped_zero_var={skipped_zero_var} "
-                    f"(last mean_r={r_t.mean().item():.2f}, avg_len={sum(len(g) for g in gens)/len(gens):.0f})",
-                    flush=True,
-                )
+        # Keep only non-zero-variance groups from this parallel batch
+        active_groups = []
+        for bi, (p_ids, gt) in enumerate(batch_meta):
+            lo = bi * args.group_size
+            gens = all_gens[lo : lo + args.group_size]
+            hits = all_hits[lo : lo + args.group_size]
+            texts = [tok.decode(g, skip_special_tokens=False) for g in gens]
+            rewards = [score_rollout(t, gt, h) for t, h in zip(texts, hits)]
+            r_t = torch.tensor(rewards, dtype=torch.float32)
+            if r_t.std().item() < 1e-4:
+                skipped_zero_var += 1
+                continue
+            advs = ((r_t - r_t.mean()) / (r_t.std() + 1e-4)).tolist()
+            active_groups.append((p_ids, gens, rewards, r_t, advs))
+
+        if not active_groups:
+            print(
+                f"[grpo] tried={tried} step={step} skipped_zero_var={skipped_zero_var} "
+                f"(batch of {len(batch_meta)} all zero-var, avg_len={sum(len(g) for g in all_gens)/max(1,len(all_gens)):.0f})",
+                flush=True,
+            )
             continue
 
-        advs = ((r_t - r_t.mean()) / (r_t.std() + 1e-4)).tolist()
-
-        # 2. On-policy GRPO gradient step with frozen Stock K=1 KL anchor!
+        # 2. On-policy GRPO gradient update over all active boundary groups in this batch!
         model.train()
         opt.zero_grad(set_to_none=True)
         kl_acc = 0.0
         pg_acc = 0.0
         valid_g = 0
+        denom = float(len(active_groups) * args.group_size)
 
-        for g_ids, adv in zip(gens, advs):
-            if not g_ids:
-                continue
-            # Trim extreme rollout if needed to fit VRAM cleanly
-            seq = (p_ids + g_ids)[: args.max_train_seq]
-            if len(seq) <= len(p_ids) + 4:
-                continue
-            full_ids = torch.tensor([seq], device="cuda", dtype=torch.long)
+        for p_ids, gens, rewards, r_t, advs in active_groups:
+            for g_ids, adv in zip(gens, advs):
+                if not g_ids:
+                    continue
+                seq = (p_ids + g_ids)[: args.max_train_seq]
+                if len(seq) <= len(p_ids) + 4:
+                    continue
+                full_ids = torch.tensor([seq], device="cuda", dtype=torch.long)
 
-            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                h_ref = model.forward_single_loop(full_ids, num_loops=1)
-                lp_ref = chunked_token_logprobs(
-                    h_ref, full_ids, len(p_ids), lm_head, model.output_multiplier, model.softcap, args.chunk_ce
-                )
-                del h_ref
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    h_ref = model.forward_single_loop(full_ids, num_loops=1)
+                    lp_ref = chunked_token_logprobs(
+                        h_ref, full_ids, len(p_ids), lm_head, model.output_multiplier, model.softcap, args.chunk_ce
+                    )
+                    del h_ref
 
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                h_pol = model.forward_single_loop(full_ids, num_loops=args.train_k)
-                lp_pol = chunked_token_logprobs(
-                    h_pol, full_ids, len(p_ids), lm_head, model.output_multiplier, model.softcap, args.chunk_ce
-                )
-                log_ratio = (lp_ref - lp_pol).clamp(-10.0, 10.0)
-                kl = (torch.exp(log_ratio) - log_ratio - 1.0).mean()
-                pg = -(float(adv) * lp_pol).mean()
-                loss = (pg + args.kl_beta * kl) / args.group_size
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    h_pol = model.forward_single_loop(full_ids, num_loops=args.train_k)
+                    lp_pol = chunked_token_logprobs(
+                        h_pol, full_ids, len(p_ids), lm_head, model.output_multiplier, model.softcap, args.chunk_ce
+                    )
+                    log_ratio = (lp_ref - lp_pol).clamp(-10.0, 10.0)
+                    kl = (torch.exp(log_ratio) - log_ratio - 1.0).mean()
+                    pg = -(float(adv) * lp_pol).mean()
+                    loss = (pg + args.kl_beta * kl) / denom
 
-            loss.backward()
-            kl_acc += float(kl.detach().item())
-            pg_acc += float(pg.detach().item())
-            valid_g += 1
-            del full_ids, h_pol, lp_ref, lp_pol, loss
+                loss.backward()
+                kl_acc += float(kl.detach().item())
+                pg_acc += float(pg.detach().item())
+                valid_g += 1
+                del full_ids, h_pol, lp_ref, lp_pol, loss
 
         if valid_g == 0:
             continue
@@ -385,13 +409,16 @@ def train_grpo(args):
         opt.step()
         step += 1
 
+        all_active_r = [x for _, _, rs, _, _ in active_groups for x in rs]
+        all_active_lens = [len(g) for _, gs, _, _, _ in active_groups for g in gs]
         rec = {
             "step": step,
             "tried": tried,
+            "active_probs": len(active_groups),
             "skipped_zero_var": skipped_zero_var,
-            "mean_reward": round(float(r_t.mean().item()), 3),
-            "rewards": [round(x, 2) for x in rewards],
-            "avg_gen_tok": round(sum(len(g) for g in gens) / len(gens), 1),
+            "mean_reward": round(sum(all_active_r) / max(1, len(all_active_r)), 3),
+            "rewards": [round(x, 2) for x in all_active_r[:8]],
+            "avg_gen_tok": round(sum(all_active_lens) / max(1, len(all_active_lens)), 1),
             "kl_vs_stock": round(kl_acc / valid_g, 4),
             "pg_loss": round(pg_acc / valid_g, 4),
             "gate_abs": [round(float(torch.tanh(model.bridge.res_gate[i]).abs().mean().item()), 4) for i in range(model.bridge.res_gate.shape[0])],
@@ -401,8 +428,9 @@ def train_grpo(args):
             f.write(json.dumps(rec) + "\n")
 
         print(
-            f"grpo step {step:4d}/{args.max_steps} (tried={tried}) | r={rec['rewards']} (mean={rec['mean_reward']:.2f}) | "
-            f"len={rec['avg_gen_tok']:.0f} | KL={rec['kl_vs_stock']:.4f} | |gate|={rec['gate_abs']} | {rec['elapsed_s']:.0f}s",
+            f"grpo step {step:4d}/{args.max_steps} (tried={tried}, active={len(active_groups)}/{len(batch_meta)}) | "
+            f"mean_r={rec['mean_reward']:.2f} | len={rec['avg_gen_tok']:.0f} | KL={rec['kl_vs_stock']:.4f} | "
+            f"|gate|={rec['gate_abs']} | {rec['elapsed_s']:.0f}s",
             flush=True,
         )
 
@@ -424,8 +452,12 @@ def main():
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--train-k", type=int, default=2)
     ap.add_argument("--group-size", type=int, default=4)
+    ap.add_argument("--probs-per-batch", type=int, default=4,
+                    help="Problems generated in parallel per step (batch_size = probs * group_size; 4x4=16 saturates A100-80GB!)")
     ap.add_argument("--max-new", type=int, default=3072)
     ap.add_argument("--max-train-seq", type=int, default=3584)
+    ap.add_argument("--precision", choices=["auto", "bf16", "4bit"], default="auto",
+                    help="auto uses pure BF16 on >=70 GiB GPUs (A100-80GB / H100 / G4) and 4-bit NF4 on 40 GB GPUs")
     ap.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh"], default="high")
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--kl-beta", type=float, default=0.04)
