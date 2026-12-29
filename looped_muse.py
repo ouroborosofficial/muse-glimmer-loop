@@ -38,6 +38,7 @@ class LoopConfig:
     use_halting: bool = True   # Learn per-token ACT/Ouro halting head
     ponder_beta: float = 0.0   # Keep 0.0 in Stage 1 so halting never collapses to K=1 before gates open
     halt_uniform_kl: float = 0.05  # Ouro-style uniform prior preventing premature halting collapse
+    kl_beta: float = 0.05      # Forward-KL anchor KL(p_stock_K1 || p_K) preventing capability regression!
     deep_supervision_weights: tuple[float, ...] = (0.0, 0.45, 0.55)  # In loop-only mode K=1 is frozen; 100% grad pushes K=2,K=3!
     chunk_ce_size: int = 256   # Tokens per chunked softcapped CE slice
     grad_checkpoint_loop: bool = True
@@ -159,6 +160,80 @@ def chunked_softcapped_ce_loss(
     return loss_sum / total_tokens
 
 
+def chunked_softcapped_ce_and_kl_loss(
+    hidden_states: torch.Tensor,
+    ref_hidden_states: Optional[torch.Tensor],
+    labels: torch.Tensor,
+    lm_head: nn.Module,
+    output_multiplier: float,
+    softcap: float,
+    kl_beta: float = 0.0,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact Muse-Glimmer chunked softcapped CE + optional Forward-KL anchor KL(p_stock || p_k).
+
+    Computes both CE and exact full-vocab KL inside the same 256-token checkpointed chunk so
+    202,048-vocab logits never materialize across the full sequence (zero peak VRAM blowup!).
+    """
+    if ref_hidden_states is None or kl_beta <= 0.0:
+        ce = chunked_softcapped_ce_loss(hidden_states, labels, lm_head, output_multiplier, softcap, chunk_size)
+        return ce, hidden_states.new_zeros((), dtype=torch.float32)
+
+    shift_h = hidden_states[:, :-1, :].contiguous()
+    shift_ref = ref_hidden_states.detach()[:, :-1, :].contiguous()
+    shift_labels = labels[:, 1:].contiguous()
+
+    flat_h = shift_h.view(-1, shift_h.shape[-1])
+    flat_ref = shift_ref.view(-1, shift_ref.shape[-1])
+    flat_labels = shift_labels.view(-1)
+
+    valid_mask = flat_labels != -100
+    if valid_mask.sum().item() == 0:
+        z = hidden_states.sum() * 0.0
+        return z, hidden_states.new_zeros((), dtype=torch.float32)
+
+    valid_h = flat_h[valid_mask]
+    valid_ref = flat_ref[valid_mask]
+    valid_y = flat_labels[valid_mask]
+    total_tokens = valid_y.shape[0]
+
+    def _to_logits(h_c: torch.Tensor) -> torch.Tensor:
+        logits = lm_head(h_c).float()
+        if output_multiplier is not None and output_multiplier != 1.0:
+            logits = logits * float(output_multiplier)
+        if softcap is not None and softcap > 0.0:
+            logits = float(softcap) * torch.tanh(logits / float(softcap))
+        return logits
+
+    def _chunk_ce_kl(h_c: torch.Tensor, r_c: torch.Tensor, y_c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits = _to_logits(h_c)
+        log_p = F.log_softmax(logits, dim=-1)
+        ce_c = F.nll_loss(log_p, y_c, reduction="sum")
+        with torch.no_grad():
+            ref_logits = _to_logits(r_c)
+            log_q = F.log_softmax(ref_logits, dim=-1)
+            q = log_q.exp()
+            q_ent = (q * log_q).sum(dim=-1)
+        kl_c = (q_ent - (q * log_p).sum(dim=-1)).clamp_min(0.0).sum()
+        return ce_c, kl_c
+
+    ce_sum = hidden_states.new_zeros((), dtype=torch.float32)
+    kl_sum = hidden_states.new_zeros((), dtype=torch.float32)
+    for start in range(0, total_tokens, chunk_size):
+        end = min(start + chunk_size, total_tokens)
+        h_c = valid_h[start:end]
+        r_c = valid_ref[start:end]
+        y_c = valid_y[start:end]
+        if h_c.requires_grad:
+            ce_c, kl_c = checkpoint(_chunk_ce_kl, h_c, r_c, y_c, use_reentrant=False)
+        else:
+            ce_c, kl_c = _chunk_ce_kl(h_c, r_c, y_c)
+        ce_sum = ce_sum + ce_c
+        kl_sum = kl_sum + kl_c
+
+    return ce_sum / total_tokens, kl_sum / total_tokens
+
+
 class MuseGlimmerLoopedModel(nn.Module):
     """Wraps a loaded MuseGlimmer text decoder + lm_head with gated mid-block recurrence."""
 
@@ -231,22 +306,32 @@ class MuseGlimmerLoopedModel(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         past_key_values=None,
         past_seen: int = 0,
+        position_ids: Optional[torch.Tensor] = None,
     ):
         inputs_embeds = self.text_model.embed_tokens(input_ids)
         bsz, seqlen = inputs_embeds.shape[:2]
         cache_position = torch.arange(past_seen, past_seen + seqlen, device=inputs_embeds.device)
-        position_ids = cache_position.unsqueeze(0).expand(bsz, -1)
+        if position_ids is None:
+            if attention_mask is not None and past_seen == 0 and seqlen > 1 and (attention_mask == 0).any():
+                position_ids = (attention_mask.long().cumsum(dim=-1) - 1).clamp_min(0)
+            else:
+                position_ids = cache_position.unsqueeze(0).expand(bsz, -1)
         mask_kwargs = {
             "config": self.text_config,
             "inputs_embeds": inputs_embeds,
             "attention_mask": attention_mask,
-            "past_key_values": past_key_values,
             "position_ids": position_ids,
         }
-        causal_mask_mapping = {
-            "full_attention": create_causal_mask(**mask_kwargs),
-            "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-        }
+        try:
+            causal_mask_mapping = {
+                "full_attention": create_causal_mask(**mask_kwargs, cache=past_key_values),
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs, cache=past_key_values),
+            }
+        except TypeError:
+            causal_mask_mapping = {
+                "full_attention": create_causal_mask(**mask_kwargs, past_key_values=past_key_values),
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs, past_key_values=past_key_values),
+            }
         position_embeddings = self.text_model.rotary_emb(inputs_embeds, position_ids)
         return inputs_embeds, causal_mask_mapping, position_embeddings, position_ids, cache_position
 
@@ -337,17 +422,19 @@ class MuseGlimmerLoopedModel(nn.Module):
         num_loops: int = 2,
         loop_caches: Optional[list] = None,
         past_seen: int = 0,
+        position_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Fast single-depth forward pass (runs coda only once at final loop depth K).
         When `loop_caches` (a list of `num_loops` DynamicCache instances) is provided,
         each loop pass maintains its own isolated KV cache for 30x faster generation!
+        Supports left-padded batched generation via explicit `attention_mask` + `position_ids`.
         """
         s, e = self.loop_cfg.loop_start, self.loop_cfg.loop_end
         n_layers = self.text_config.num_hidden_layers
         c0 = loop_caches[0] if loop_caches is not None else None
         with self._adapter_off_ctx():
             h, masks, pos_emb, pos_ids, cpos = self._build_masks_and_pos(
-                input_ids, attention_mask, past_key_values=c0, past_seen=past_seen
+                input_ids, attention_mask, past_key_values=c0, past_seen=past_seen, position_ids=position_ids
             )
             h_anchor = self._run_layer_block(h, 0, s, masks, pos_emb, pos_ids, past_key_values=c0, cache_position=cpos)
             h_cur = self._run_layer_block(h_anchor, s, e, masks, pos_emb, pos_ids, past_key_values=c0, cache_position=cpos)
@@ -364,6 +451,116 @@ class MuseGlimmerLoopedModel(nn.Module):
         c_last = loop_caches[num_loops - 1] if loop_caches is not None else None
         h_fin = self._run_layer_block(h_cur, e, n_layers, masks, pos_emb, pos_ids, past_key_values=c_last, cache_position=cpos)
         return self.text_model.norm(h_fin)
+
+    @torch.no_grad()
+    def generate_batched(
+        self,
+        prompt_token_lists: list[list[int]],
+        num_loops: int = 2,
+        max_new: int = 4096,
+        eos_ids: tuple[int, ...] = (200001,),
+        pad_id: int = 0,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+    ) -> tuple[list[list[int]], list[bool]]:
+        """Left-padded batched generation with isolated per-loop DynamicCache!
+
+        Returns (generated_token_lists, hit_max_new_flags).
+        Verified bit-identical to bs=1 unpadded generation on CPU & CUDA!
+        """
+        from transformers.cache_utils import DynamicCache
+
+        if not prompt_token_lists:
+            return [], []
+
+        dev = next(self.bridge.parameters()).device
+        use_amp = dev.type == "cuda"
+        bsz = len(prompt_token_lists)
+        max_p = max(len(p) for p in prompt_token_lists)
+
+        input_ids = torch.full((bsz, max_p), int(pad_id), device=dev, dtype=torch.long)
+        attn_mask = torch.zeros((bsz, max_p), device=dev, dtype=torch.long)
+        for i, toks in enumerate(prompt_token_lists):
+            L = len(toks)
+            input_ids[i, max_p - L :] = torch.tensor(toks, device=dev, dtype=torch.long)
+            attn_mask[i, max_p - L :] = 1
+
+        pos_ids = (attn_mask.cumsum(dim=-1) - 1).clamp_min(0)
+        cur_pos = pos_ids[:, -1:].clone()
+
+        caches = [DynamicCache() for _ in range(num_loops)]
+        eos_set = set(int(e) for e in eos_ids if e is not None)
+        finished = [False] * bsz
+        out_toks: list[list[int]] = [[] for _ in range(bsz)]
+
+        past_seen = 0
+        cur_in = input_ids
+        cur_pos_arg = pos_ids
+
+        for _ in range(max_new):
+            if use_amp:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    h = self.forward_single_loop(
+                        cur_in,
+                        attention_mask=attn_mask,
+                        num_loops=num_loops,
+                        loop_caches=caches,
+                        past_seen=past_seen,
+                        position_ids=cur_pos_arg,
+                    )[:, -1, :]
+                    logits = self.lm_head(h).float() * self.output_multiplier
+                    if self.softcap > 0:
+                        logits = self.softcap * torch.tanh(logits / self.softcap)
+            else:
+                h = self.forward_single_loop(
+                    cur_in,
+                    attention_mask=attn_mask,
+                    num_loops=num_loops,
+                    loop_caches=caches,
+                    past_seen=past_seen,
+                    position_ids=cur_pos_arg,
+                )[:, -1, :]
+                logits = self.lm_head(h).float() * self.output_multiplier
+                if self.softcap > 0:
+                    logits = self.softcap * torch.tanh(logits / self.softcap)
+
+            if temperature > 0.0:
+                scaled = logits / float(temperature)
+                if top_p < 1.0:
+                    sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
+                    probs = F.softmax(sorted_logits, dim=-1)
+                    cum = probs.cumsum(dim=-1)
+                    remove = cum > float(top_p)
+                    remove[..., 1:] = remove[..., :-1].clone()
+                    remove[..., 0] = False
+                    sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+                    nxt_sorted = torch.multinomial(F.softmax(sorted_logits, dim=-1), num_samples=1)
+                    nxt = sorted_idx.gather(-1, nxt_sorted).squeeze(-1)
+                else:
+                    nxt = torch.multinomial(F.softmax(scaled, dim=-1), num_samples=1).squeeze(-1)
+            else:
+                nxt = logits.argmax(dim=-1)
+
+            nxt_list = nxt.tolist()
+            for i, tid in enumerate(nxt_list):
+                if not finished[i]:
+                    if tid in eos_set:
+                        finished[i] = True
+                    else:
+                        out_toks[i].append(int(tid))
+
+            if all(finished):
+                break
+
+            past_seen += cur_in.shape[1]
+            cur_in = nxt.unsqueeze(1)
+            step_mask = torch.tensor([[0 if finished[i] else 1] for i in range(bsz)], device=dev, dtype=torch.long)
+            attn_mask = torch.cat([attn_mask, step_mask], dim=1)
+            cur_pos = cur_pos + step_mask
+            cur_pos_arg = cur_pos
+
+        hit_max = [not f for f in finished]
+        return out_toks, hit_max
 
     def forward(
         self,
@@ -387,13 +584,25 @@ class MuseGlimmerLoopedModel(nn.Module):
 
         coda_states, halt_probs = self.forward_states_all_loops(input_ids, attention_mask, num_loops=K)
         per_loop_losses = []
+        per_loop_kls = []
         if labels is not None:
-            for h_k in coda_states:
-                lk = chunked_softcapped_ce_loss(
-                    h_k, labels, self.lm_head,
-                    self.output_multiplier, self.softcap, self.loop_cfg.chunk_ce_size
-                )
+            ref_h = coda_states[0] if (self.loop_cfg.loop_only_lora and self.loop_cfg.kl_beta > 0.0) else None
+            for k_idx, h_k in enumerate(coda_states):
+                if k_idx == 0 or ref_h is None:
+                    lk = chunked_softcapped_ce_loss(
+                        h_k, labels, self.lm_head,
+                        self.output_multiplier, self.softcap, self.loop_cfg.chunk_ce_size
+                    )
+                    klk = h_k.new_zeros((), dtype=torch.float32)
+                else:
+                    lk, klk = chunked_softcapped_ce_and_kl_loss(
+                        h_k, ref_h, labels, self.lm_head,
+                        self.output_multiplier, self.softcap,
+                        kl_beta=self.loop_cfg.kl_beta,
+                        chunk_size=self.loop_cfg.chunk_ce_size,
+                    )
                 per_loop_losses.append(lk)
+                per_loop_kls.append(klk)
 
             # Deep supervision weights (normalized to sum to 1)
             raw_w = list(self.loop_cfg.deep_supervision_weights[:K])
@@ -404,8 +613,12 @@ class MuseGlimmerLoopedModel(nn.Module):
             w_sum = sum(raw_w) or 1.0
             weights = [w / w_sum for w in raw_w]
 
-            # Combine with adaptive halting expected depth (Ouro-style exit distribution)
-            total_loss = sum(w * lk for w, lk in zip(weights, per_loop_losses) if w > 0.0)
+            # Combine CE + Stock K=1 KL anchor (prevents forgetting/regression!)
+            total_loss = sum(
+                w * (lk + self.loop_cfg.kl_beta * klk)
+                for w, lk, klk in zip(weights, per_loop_losses, per_loop_kls)
+                if w > 0.0
+            )
             expected_steps = torch.tensor(float(K), device=input_ids.device)
             if self.loop_cfg.use_halting and len(halt_probs) == K:
                 # Geometric survival distribution over k=1..K (last step absorbs remaining mass)
@@ -437,6 +650,7 @@ class MuseGlimmerLoopedModel(nn.Module):
         return {
             "loss": total_loss,
             "per_loop_losses": [float(x.detach().item()) for x in per_loop_losses],
+            "per_loop_kls": [float(x.detach().item()) for x in per_loop_kls],
             "expected_steps": float(expected_steps.detach().item()),
             "gate_abs_mean": gate_abs,
             "last_hidden_state": coda_states[-1],

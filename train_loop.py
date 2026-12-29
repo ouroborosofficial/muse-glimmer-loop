@@ -50,6 +50,7 @@ def run_local_smoke_test():
         max_loops=3,
         loop_only_lora=True,
         init_gate=0.0,
+        kl_beta=0.05,
         chunk_ce_size=7,
         grad_checkpoint_loop=False,
     )
@@ -111,9 +112,24 @@ def run_local_smoke_test():
         opt.step()
         print(
             f"  Step {step}: loss={out['loss'].item():.4f} per_loop={[round(v,4) for v in out['per_loop_losses']]} "
-            f"E[K]={out['expected_steps']:.2f} gate_gnorm={gate_gnorm:.4f} |gate|={[round(g,4) for g in out['gate_abs_mean']]}"
+            f"kl={[round(v,4) for v in out['per_loop_kls']]} E[K]={out['expected_steps']:.2f} "
+            f"gate_gnorm={gate_gnorm:.4f} |gate|={[round(g,4) for g in out['gate_abs_mean']]}"
         )
         assert gate_gnorm > 0.0, "Loop gate received zero gradient!"
+
+    # Verify 2026 native `<think>` -> `reasoning_content` parser
+    from data_pipeline import _normalize_messages
+    parsed = _normalize_messages({
+        "messages": [
+            {"role": "system", "content": "ignored"},
+            {"role": "user", "content": "Compute 2+2"},
+            {"role": "assistant", "content": "<think>\n2+2 is 4.\n</think>\n\\boxed{4}"},
+        ]
+    })
+    assert parsed is not None and parsed[1]["reasoning_content"] == "2+2 is 4." and parsed[1]["content"] == "\\boxed{4}", (
+        f"Native think split failed: {parsed}"
+    )
+    print("  [PASS? True] Native `<think>` -> Muse-Glimmer `reasoning_content` (`to=self`) conversion")
 
     # Verify save_loop_checkpoint works cleanly
     tmp_out = Path(r"D:\museglimmer-loop\_smoke_ckpt")
@@ -128,8 +144,12 @@ def train_full(args):
     from transformers import AutoTokenizer, BitsAndBytesConfig, MuseGlimmerForConditionalGeneration
     from data_pipeline import MixedPackedLoopDataset
 
-    print(f"=== OUROBOROS LOOPED MUSE-GLIMMER-1.5-30B TRAINING ===", flush=True)
-    print(f"Model: {args.model} | Loop: [{args.loop_start}..{args.loop_end}) K={args.max_loops} | seq={args.seq_len}", flush=True)
+    print(
+        f"=== OUROBOROS VIPER-1.5 LOOPED MUSE-GLIMMER-1.5-30B TRAINING ===\n"
+        f"Model: {args.model} | Loop: [{args.loop_start}..{args.loop_end}) K={args.max_loops} | "
+        f"seq={args.seq_len} | kl_beta={args.kl_beta} | effort={args.reasoning_effort}",
+        flush=True,
+    )
 
     tok = AutoTokenizer.from_pretrained(args.model)
     if tok.pad_token is None:
@@ -184,7 +204,13 @@ def train_full(args):
         lora_dropout=0.05,
         target_modules=target_modules,
     )
-    text_model = get_peft_model(text_model, lora_cfg)
+    if args.resume_ckpt:
+        from peft import PeftModel
+        rc = Path(args.resume_ckpt)
+        text_model = PeftModel.from_pretrained(text_model, str(rc / "lora_adapter"), is_trainable=True)
+        print(f"[resume] Loaded LoRA adapter from {rc / 'lora_adapter'}", flush=True)
+    else:
+        text_model = get_peft_model(text_model, lora_cfg)
     text_model.print_trainable_parameters()
 
     loop_cfg = LoopConfig(
@@ -194,10 +220,14 @@ def train_full(args):
         loop_only_lora=args.loop_only_lora,
         init_gate=args.init_gate,
         ponder_beta=args.ponder_beta,
+        kl_beta=args.kl_beta,
         chunk_ce_size=args.chunk_ce,
         grad_checkpoint_loop=True,
     )
     model = MuseGlimmerLoopedModel(text_model, lm_head, loop_cfg).to(device="cuda")
+    if args.resume_ckpt and (Path(args.resume_ckpt) / "loop_bridge.pt").is_file():
+        model.bridge.load_state_dict(torch.load(Path(args.resume_ckpt) / "loop_bridge.pt", map_location="cuda"))
+        print(f"[resume] Loaded LoopBridge weights from {Path(args.resume_ckpt) / 'loop_bridge.pt'}", flush=True)
     model.bridge.to(device="cuda", dtype=torch.float32)
 
     # Higher LR for zero-init loop bridge/gates so recurrence opens smoothly while LoRA stays gentle
@@ -230,6 +260,8 @@ def train_full(args):
         seq_len=args.seq_len,
         seed=args.seed,
         max_samples=total_steps * args.grad_accum * args.batch_size + 64,
+        max_example_tokens=args.max_example_tokens or args.seq_len,
+        reasoning_effort=args.reasoning_effort,
     )
     loader = DataLoader(ds, batch_size=args.batch_size)
     it = iter(loader)
@@ -247,6 +279,7 @@ def train_full(args):
         opt.zero_grad(set_to_none=True)
         step_loss = 0.0
         per_loop_acc = [0.0] * args.max_loops
+        per_loop_kl_acc = [0.0] * args.max_loops
         exp_steps_acc = 0.0
         gate_abs = []
 
@@ -265,6 +298,8 @@ def train_full(args):
             step_loss += float(out["loss"].detach().item()) / args.grad_accum
             for k_i, v in enumerate(out["per_loop_losses"]):
                 per_loop_acc[k_i] += v / args.grad_accum
+            for k_i, v in enumerate(out.get("per_loop_kls") or []):
+                per_loop_kl_acc[k_i] += v / args.grad_accum
             exp_steps_acc += out["expected_steps"] / args.grad_accum
             gate_abs = out["gate_abs_mean"]
 
@@ -286,6 +321,7 @@ def train_full(args):
             "tok_s": round(tps, 1),
             "loss": round(step_loss, 4),
             "per_loop_nll": [round(v, 4) for v in per_loop_acc],
+            "per_loop_kl": [round(v, 4) for v in per_loop_kl_acc],
             "delta_k2_vs_k1": round(delta_k2, 4),
             "delta_k3_vs_k1": round(delta_k3, 4),
             "expected_steps": round(exp_steps_acc, 3),
@@ -296,10 +332,11 @@ def train_full(args):
             f.write(json.dumps(rec) + "\n")
 
         if step == 1 or step % args.log_every == 0 or step == total_steps:
+            kl_k2 = per_loop_kl_acc[1] if len(per_loop_kl_acc) > 1 else 0.0
             print(
                 f"step {step:4d}/{total_steps} | {rec['tokens_m']:5.2f}M tok ({rec['tok_s']:6.0f} tok/s) | "
                 f"NLL k1..k{args.max_loops}={rec['per_loop_nll']} (dK2={delta_k2:+.4f}, dK3={delta_k3:+.4f}) | "
-                f"E[K]={rec['expected_steps']:.2f} | |gate|={rec['gate_abs']} | peak={rec['vram_peak_gb']:.1f}GB",
+                f"KL2={kl_k2:.4f} | E[K]={rec['expected_steps']:.2f} | |gate|={rec['gate_abs']} | peak={rec['vram_peak_gb']:.1f}GB",
                 flush=True,
             )
 
@@ -333,10 +370,14 @@ def main():
     ap.add_argument("--loop-only-lora", action="store_true", default=True)
     ap.add_argument("--shared-lora", dest="loop_only_lora", action="store_false")
     ap.add_argument("--init-gate", type=float, default=0.05)
-    ap.add_argument("--seq-len", type=int, default=2048)
-    ap.add_argument("--batch-size", type=int, default=2)
-    ap.add_argument("--grad-accum", type=int, default=4)
-    ap.add_argument("--max-steps", type=int, default=300)  # 300 * 4 * 2 * 2048 = ~4.9M tokens fast PoC!
+    ap.add_argument("--kl-beta", type=float, default=0.05, help="Forward-KL anchor to frozen Stock K=1 (prevents regression!)")
+    ap.add_argument("--resume-ckpt", default=None, help="Optional checkpoint dir to resume/warm-start LoRA + LoopBridge")
+    ap.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh"], default="high")
+    ap.add_argument("--max-example-tokens", type=int, default=None, help="Max tokens per complete trace (defaults to seq_len)")
+    ap.add_argument("--seq-len", type=int, default=4096)
+    ap.add_argument("--batch-size", type=int, default=1)
+    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--max-steps", type=int, default=600)  # 600 * 8 * 4096 = ~19.7M tokens!
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-all-layers", action="store_true")
     ap.add_argument("--lora-lr", type=float, default=2e-4)
