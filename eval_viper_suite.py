@@ -26,6 +26,7 @@ from pathlib import Path
 import torch
 from datasets import load_dataset
 
+from code_verifier import decode_lcb_tests, verify_code_item
 from looped_muse import LoopConfig, MuseGlimmerLoopedModel, chunked_softcapped_ce_loss
 
 
@@ -214,6 +215,67 @@ def load_frontier_suites(args) -> dict[str, dict]:
         except Exception as e:
             print(f"[warn] supergpqa_hard load failed: {e}", flush=True)
 
+    if "lcb" in want:
+        try:
+            from huggingface_hub import hf_hub_download
+            p = hf_hub_download("livecodebench/code_generation_lite", filename="test6.jsonl", repo_type="dataset")
+            rows = [json.loads(ln) for ln in Path(p).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            # Prefer hard & medium 2025-2026 contest problems (avoid easy saturation!)
+            rows.sort(key=lambda r: (0 if r.get("difficulty") == "hard" else (1 if r.get("difficulty") == "medium" else 2), r.get("contest_date", "")))
+            items = []
+            for r in rows:
+                pub = decode_lcb_tests(r.get("public_test_cases"))
+                priv = decode_lcb_tests(r.get("private_test_cases"))
+                cases = pub + priv
+                if not cases:
+                    continue
+                meta = {}
+                try:
+                    meta = json.loads(r.get("metadata") or "{}") if isinstance(r.get("metadata"), str) else (r.get("metadata") or {})
+                except Exception:
+                    pass
+                fn_name = meta.get("func_name") or ""
+                starter = (r.get("starter_code") or "").strip()
+                is_fn = bool(fn_name) or (cases[0].get("testtype") == "functional")
+                if is_fn and not fn_name:
+                    m_fn = re.search(r"def\s+(\w+)\s*\(", starter)
+                    fn_name = m_fn.group(1) if m_fn else ""
+                if is_fn and not fn_name:
+                    continue
+                q = str(r.get("question_content") or "").strip()
+                if starter:
+                    q += f"\n\nStarter code:\n```python\n{starter}\n```"
+                spec = {
+                    "mode": "functional" if is_fn else "stdin",
+                    "fn_name": fn_name,
+                    "cases": cases,
+                    "max_cases": 20,
+                    "timeout_s": 5.0,
+                }
+                items.append((q, "", spec))
+                if len(items) >= args.n_code:
+                    break
+            suites["lcb_v6"] = {"kind": "code", "items": items}
+        except Exception as e:
+            print(f"[warn] lcb_v6 load failed: {e}", flush=True)
+
+    if "bigcodebench" in want or "bcb" in want:
+        try:
+            ds = load_dataset("bigcode/bigcodebench", split="v0.1.3")
+            items = []
+            for r in ds:
+                q = str(r.get("instruct_prompt") or r.get("complete_prompt") or "").strip()
+                cp = str(r.get("code_prompt") or "").strip()
+                if cp and cp not in q:
+                    q += f"\n\nRequired function signature / imports:\n```python\n{cp}\n```"
+                spec = {"mode": "unittest", "test_code": str(r["test"]), "timeout_s": 10.0}
+                items.append((q, "", spec))
+                if len(items) >= args.n_code:
+                    break
+            suites["bigcodebench"] = {"kind": "code", "items": items}
+        except Exception as e:
+            print(f"[warn] bigcodebench load failed: {e}", flush=True)
+
     return suites
 
 
@@ -222,6 +284,12 @@ def format_eval_prompt(question: str, kind: str, letters: str = "ABCD") -> str:
         return (
             f"Solve this graduate-level question carefully and put ONLY the single final option letter "
             f"({letters[0]}-{letters[-1]}) inside \\boxed{{}}.\n\n{question}"
+        )
+    if kind == "code":
+        return (
+            "Write a complete, self-contained, correct Python 3 solution inside a single ```python ... ``` code block. "
+            "Include all needed imports and handle edge cases cleanly.\n\n"
+            f"{question}"
         )
     return f"Solve carefully step by step and put your final simplified answer inside \\boxed{{}}.\n\n{question}"
 
@@ -280,11 +348,13 @@ def main():
     ap.add_argument("--smoke-test", action="store_true")
     ap.add_argument("--ckpt", default=None, help="Path to saved step_XXXXX checkpoint dir")
     ap.add_argument("--model", default="meta-models/Muse-Glimmer-1.5-30B")
-    ap.add_argument("--suites", default="aime26,aime25,math500,gpqa", help="Comma-separated: aime26,aime25,math500,gpqa,supergpqa")
+    ap.add_argument("--suites", default="aime26,aime25,math500,gpqa,lcb,bigcodebench",
+                    help="Comma-separated: aime26,aime25,math500,gpqa,supergpqa,lcb,bigcodebench")
     ap.add_argument("--ks", default="1,2", help="Loop depths to compare (e.g. 1,2 or 1,2,3)")
     ap.add_argument("--n-math", type=int, default=50)
     ap.add_argument("--n-aime", type=int, default=30)
     ap.add_argument("--n-gpqa", type=int, default=50)
+    ap.add_argument("--n-code", type=int, default=40)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--max-new", type=int, default=4096)
     ap.add_argument("--precision", choices=["auto", "bf16", "4bit"], default="auto",
@@ -392,6 +462,9 @@ def main():
                     if kind == "mcqa":
                         pred = extract_mcqa_letter(txt, letters)
                         ok = (pred == gt)
+                    elif kind == "code":
+                        ok, frac = verify_code_item(txt, gt, stop_on_fail=True)
+                        pred = f"pass={ok} ({frac:.2f})"
                     else:
                         pred = extract_math_pred(txt)
                         ok = math_answers_equal(pred, gt)

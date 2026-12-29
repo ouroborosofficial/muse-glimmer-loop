@@ -25,6 +25,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from code_verifier import verify_code_item
 from eval_viper_suite import (
     build_prompt_ids,
     extract_last_boxed,
@@ -75,10 +76,17 @@ def chunked_token_logprobs(
     return torch.cat(parts, dim=0)  # [C] float32
 
 
-def score_rollout(text: str, expected_answer: str, hit_max_new: bool) -> float:
-    """Verifiable math accuracy reward + small clean-completion format reward."""
+def score_rollout(text: str, item: dict, hit_max_new: bool) -> float:
+    """Exact verifiable reward: boxed math equivalence OR real subprocess unit-test execution!"""
+    if item["kind"] == "code":
+        ok, frac = verify_code_item(text, item["spec"], stop_on_fail=False)
+        if ok:
+            return 1.0 if not hit_max_new else 0.9
+        if frac > 0.0:
+            return round(0.05 + 0.35 * frac, 4)
+        return 0.0
     pred = extract_math_pred(text)
-    correct = math_answers_equal(pred, expected_answer)
+    correct = math_answers_equal(pred, item["gt"])
     body = extract_user_channel(text)
     has_boxed = bool(extract_last_boxed(body))
     if correct:
@@ -88,51 +96,93 @@ def score_rollout(text: str, expected_answer: str, hit_max_new: bool) -> float:
     return 0.0
 
 
-def stream_verifiable_rl_problems(seed: int):
-    """Stream hard 2026 verifiable math RL problems (`Nemotron-RL-math-OpenMathReasoning` + `Dolci-Think-RL-32B`)."""
+def stream_verifiable_rl_problems(seed: int, domains: str = "math,code"):
+    """Stream hard verifiable RL problems (ZERO external teacher solutions — questions + verifiers ONLY!)."""
     from datasets import load_dataset
 
+    want = set(d.strip().lower() for d in domains.split(",") if d.strip())
     streams = []
-    for repo, split in (
-        ("nvidia/Nemotron-RL-math-OpenMathReasoning", "train"),
-        ("allenai/Dolci-Think-RL-32B", "train"),
-        ("HuggingFaceH4/MATH-500", "test"),
-    ):
-        try:
-            ds = load_dataset(repo, split=split, streaming=True).shuffle(seed=seed, buffer_size=512)
-            it = iter(ds)
-            first = next(it)
-            streams.append((repo, itertools.chain([first], it)))
-            print(f"[rl-data] Connected verifiable RL stream: {repo} ({split})", flush=True)
-            if len(streams) >= 2:
+
+    if "math" in want:
+        for repo, split in (
+            ("nvidia/Nemotron-RL-math-OpenMathReasoning", "train"),
+            ("allenai/Dolci-Think-RL-32B", "train"),
+            ("HuggingFaceH4/MATH-500", "test"),
+        ):
+            try:
+                ds = load_dataset(repo, split=split, streaming=True).shuffle(seed=seed, buffer_size=512)
+                it = iter(ds)
+                first = next(it)
+                streams.append(("math", repo, itertools.chain([first], it)))
+                print(f"[rl-data] Connected verifiable MATH stream: {repo} ({split})", flush=True)
+                if sum(1 for k, _, _ in streams if k == "math") >= 2:
+                    break
+            except Exception as e:
+                print(f"[rl-data] Skip {repo}: {type(e).__name__}: {str(e)[:100]}", flush=True)
+
+    if "code" in want:
+        for repo, split in (
+            ("open-r1/verifiable-coding-problems-python_decontaminated", "train"),
+            ("PrimeIntellect/verifiable-coding-problems", "train"),
+        ):
+            try:
+                ds = load_dataset(repo, split=split, streaming=True).shuffle(seed=seed + 13, buffer_size=512)
+                it = iter(ds)
+                first = next(it)
+                streams.append(("code", repo, itertools.chain([first], it)))
+                print(f"[rl-data] Connected verifiable CODE stream: {repo} ({split})", flush=True)
                 break
-        except Exception as e:
-            print(f"[rl-data] Skip {repo}: {type(e).__name__}: {str(e)[:100]}", flush=True)
+            except Exception as e:
+                print(f"[rl-data] Skip {repo}: {type(e).__name__}: {str(e)[:100]}", flush=True)
 
     if not streams:
         raise RuntimeError("No verifiable RL dataset stream available!")
 
     rng = random.Random(seed)
+    weights = [0.40 if kind == "code" else 0.30 for kind, _, _ in streams]
     while True:
-        repo, it = streams[rng.randrange(len(streams))]
+        kind, repo, it = rng.choices(streams, weights=weights, k=1)[0]
         try:
             row = next(it)
         except StopIteration:
             break
-        if "question" in row and row.get("expected_answer"):
+        if kind == "code":
+            q = str(row.get("problem") or row.get("prompt") or "").strip()
+            vi = row.get("verification_info") or {}
+            if isinstance(vi, str):
+                try:
+                    vi = json.loads(vi)
+                except Exception:
+                    vi = {}
+            tcs = vi.get("test_cases") or []
+            if not q or not tcs:
+                continue
+            fn_name = str(tcs[0].get("fn_name") or "").strip()
+            tc_type = str(tcs[0].get("type") or "stdin_stdout").lower()
+            is_fn = bool(fn_name) or ("func" in tc_type)
+            if is_fn and not fn_name:
+                continue
+            spec = {
+                "mode": "functional" if is_fn else "stdin",
+                "fn_name": fn_name,
+                "cases": tcs[:12],
+                "max_cases": 12,
+                "timeout_s": 3.0,
+            }
+            yield {"kind": "code", "question": q, "spec": spec}
+        elif "question" in row and row.get("expected_answer"):
             q = str(row["question"]).strip()
             ans = str(row["expected_answer"]).strip()
             if q and ans and len(ans) <= 48:
-                yield q, ans
+                yield {"kind": "math", "question": q, "gt": ans}
         elif "prompt" in row and row.get("ground_truth"):
             gt = row["ground_truth"]
             ans = str(gt[0] if isinstance(gt, list) and gt else gt).strip()
             q = str(row["prompt"]).strip()
-            # Keep only verifiable short math/numeric targets (skip rubric/freeform rows)
             if q and ans and len(ans) <= 32 and not ans.startswith("{"):
-                yield q, ans
+                yield {"kind": "math", "question": q, "gt": ans}
         elif "problem" in row and row.get("answer"):
-            yield str(row["problem"]).strip(), str(row["answer"]).strip()
+            yield {"kind": "math", "question": str(row["problem"]).strip(), "gt": str(row["answer"]).strip()}
 
 
 def run_local_smoke_test():
@@ -202,8 +252,13 @@ def run_local_smoke_test():
     opt.step()
     assert gnorm > 0.0, "Zero GRPO gradient on LoopBridge gate!"
     print(f"  [PASS? True] GRPO 4-rollout step loss={tot_loss:.4f} | bridge gate grad_norm={gnorm:.4f}")
-    assert score_rollout("assistant to=user<|message|>\\boxed{42}", "42", False) == 1.0
-    assert score_rollout("assistant to=user<|message|>\\boxed{41}", "42", False) == 0.05
+    assert score_rollout("assistant to=user<|message|>\\boxed{42}", {"kind": "math", "gt": "42"}, False) == 1.0
+    assert score_rollout("assistant to=user<|message|>\\boxed{41}", {"kind": "math", "gt": "42"}, False) == 0.05
+    assert score_rollout(
+        "assistant to=user<|message|>```python\nprint(int(input())*2)\n```",
+        {"kind": "code", "spec": {"mode": "stdin", "cases": [{"input": "7\n", "output": "14\n"}]}},
+        False,
+    ) == 1.0
     print("=== VIPER-1.5 GRPO SMOKE TEST 100% PASSED! ===")
 
 
@@ -303,7 +358,7 @@ def train_grpo(args):
         {"params": lora_params, "lr": args.lr, "weight_decay": 0.01},
     ])
 
-    prob_stream = stream_verifiable_rl_problems(args.seed)
+    prob_stream = stream_verifiable_rl_problems(args.seed, domains=args.domains)
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = out_dir / "grpo_log.jsonl"
@@ -318,13 +373,13 @@ def train_grpo(args):
         batch_meta = []
         batch_prompts = []
         while len(batch_meta) < args.probs_per_batch:
-            q, gt = next(prob_stream)
+            item = next(prob_stream)
             tried += 1
-            prompt_txt = format_eval_prompt(q, "math")
+            prompt_txt = format_eval_prompt(item["question"], item["kind"])
             p_ids = build_prompt_ids(tok, prompt_txt, args.reasoning_effort)
             if len(p_ids) > 1024:
                 continue
-            batch_meta.append((p_ids, gt))
+            batch_meta.append((p_ids, item))
             for _ in range(args.group_size):
                 batch_prompts.append(p_ids)
 
@@ -341,12 +396,12 @@ def train_grpo(args):
 
         # Keep only non-zero-variance groups from this parallel batch
         active_groups = []
-        for bi, (p_ids, gt) in enumerate(batch_meta):
+        for bi, (p_ids, item) in enumerate(batch_meta):
             lo = bi * args.group_size
             gens = all_gens[lo : lo + args.group_size]
             hits = all_hits[lo : lo + args.group_size]
             texts = [tok.decode(g, skip_special_tokens=False) for g in gens]
-            rewards = [score_rollout(t, gt, h) for t, h in zip(texts, hits)]
+            rewards = [score_rollout(t, item, h) for t, h in zip(texts, hits)]
             r_t = torch.tensor(rewards, dtype=torch.float32)
             if r_t.std().item() < 1e-4:
                 skipped_zero_var += 1
@@ -451,6 +506,7 @@ def main():
     ap.add_argument("--init-gate", type=float, default=0.05)
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--train-k", type=int, default=2)
+    ap.add_argument("--domains", default="math,code", help="Verifiable RL domains: math,code (or math / code)")
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--probs-per-batch", type=int, default=4,
                     help="Problems generated in parallel per step (batch_size = probs * group_size; 4x4=16 saturates A100-80GB!)")
